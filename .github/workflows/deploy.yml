@@ -52,12 +52,22 @@ jobs:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
+          # Tolerate pasted secrets with spaces, Windows line endings or keyscan comments.
+          host=$(printf '%s' "$DEPLOY_HOST" | tr -d '[:space:]')
+          host_key=$(printf '%s\n' "$DEPLOY_KNOWN_HOSTS" | tr -d '\r' |
+            grep -Eo 'ssh-ed25519 [A-Za-z0-9+/]+=*' | head -n 1 || true)
+          [ -n "$host" ] || { echo "::error::Secret DEPLOY_HOST is empty."; exit 1; }
+          [ -n "$host_key" ] || {
+            echo "::error::Secret DEPLOY_KNOWN_HOSTS has no ssh-ed25519 key line."; exit 1; }
+          grep -q 'PRIVATE KEY' <<< "$DEPLOY_SSH_KEY" || {
+            echo "::error::Secret DEPLOY_SSH_KEY is not a private key."; exit 1; }
+
           install -m 700 -d ~/.ssh
-          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > ~/.ssh/deploy
           chmod 600 ~/.ssh/deploy
+          printf '%s %s\n' "$host" "$host_key" > ~/.ssh/known_hosts
           # The server key only runs /usr/local/bin/warehouse-deploy, which backs up the
           # database, builds, migrates on start and rolls back if the new version fails.
           git archive --format=tar.gz HEAD |
             ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
-              -o ServerAliveInterval=30 "root@$DEPLOY_HOST"
+              -o UserKnownHostsFile=~/.ssh/known_hosts -o ServerAliveInterval=30 "root@$host"

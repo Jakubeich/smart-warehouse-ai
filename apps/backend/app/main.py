@@ -296,15 +296,25 @@ def create_app(database: Repository | None = None) -> FastAPI:
 
     @app.get("/api/simulations")
     async def simulations() -> list[dict[str, Any]]:
-        return [
-            {
-                "id": s.engine.state.id,
-                "name": s.engine.state.name,
-                "status": s.engine.state.status,
-                "tick": s.engine.state.tick,
+        def summary(state: SimulationState) -> dict[str, Any]:
+            training = state.training_loop
+            return {
+                "id": state.id,
+                "name": state.name,
+                "status": state.status,
+                "tick": state.tick,
+                "speed": state.speed,
+                "robots": len(state.robots),
+                "tasks": len(state.tasks),
+                "completed_tasks": state.metrics.completed_tasks,
+                "training": training.model_dump(
+                    include={"active", "attempt", "finished_attempts", "best_completed_tasks"}
+                )
+                if training
+                else None,
             }
-            for s in sessions.values()
-        ]
+
+        return [summary(s.engine.state) for s in list(sessions.values())]
 
     @app.get("/api/simulations/{sid}")
     async def simulation(sid: str) -> SimulationState:

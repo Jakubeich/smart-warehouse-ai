@@ -82,7 +82,7 @@ export function NeuralModelPanel() {
               <dd>{model.id}</dd>
             </div>
             <div>
-              <dt>Aktualizace vah</dt>
+              <dt>Převzaté ověřené modely</dt>
               <dd data-testid="neural-updates">{format(model.updates)}</dd>
             </div>
             <div>
@@ -95,12 +95,12 @@ export function NeuralModelPanel() {
             </div>
           </dl>
           <p className="subtle">
-            Běžné i opakované simulace přidávají zkušenosti do společného modelu.
-            Nové sklady začínají s jeho aktuálními vahami.
+            Běžné i opakované simulace sbírají zkušenosti. Váhy mění jen ověřovací
+            trénink a nový model se použije, jen když nezhorší žádný testovací sklad.
           </p>
           {shared && (
             <>
-              <h3>Doplňkový trénink na vygenerovaných mapách</h3>
+              <h3>Ověřovací trénink na vygenerovaných mapách</h3>
               <dl className="learning-facts">
                 <div>
                   <dt>Vyhodnocená kola</dt>

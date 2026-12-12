@@ -14,7 +14,7 @@ from app.domain.grid import Grid
 from app.domain.models import Point, Scenario
 from app.main import create_app
 from app.neural.coordination import simultaneous_moves
-from app.neural.online import UPDATE_TICKS, Experience, OnlineLearning
+from app.neural.online import UPDATE_TICKS, Experience, OnlineLearning, live_replay
 from app.neural.policy import (
     FEATURE_COUNT,
     Action,
@@ -30,6 +30,7 @@ from app.neural.policy import (
 from app.neural.shared import (
     MapResult,
     generated_batch,
+    live_memories,
     protects,
     save_round,
     simulate,
@@ -38,8 +39,6 @@ from app.neural.training import (
     AttemptScore,
     aisle_candidate_from,
     charging_candidate_from,
-    consider,
-    scenario_key,
 )
 from app.persistence.database import Base, Repository
 from app.simulation.engine import TRAINING_STALL_MESSAGE, TRAINING_STALL_TICKS, Engine
@@ -97,13 +96,13 @@ def test_neural_simulation_controls_dispatch_charging_and_movement(
         for _ in range(UPDATE_TICKS - 1):
             current = client.post(endpoint + "/step").json()
         assert current["tick"] == UPDATE_TICKS
-        assert current["neural_updates"] == 1
+        # Live experience is stored, but weights change only through verified training.
+        assert current["neural_updates"] == 0
         assert current["neural_learned_samples"] > 0
         assert current["neural_last_model_id"] == model
-        updated_model = current["config"]["neural_model_id"]
-        assert updated_model != model
+        assert current["config"]["neural_model_id"] == model
         subsequent = client.post(endpoint + "/step").json()
-        assert subsequent["neural_last_model_id"] == updated_model
+        assert subsequent["neural_last_model_id"] == model
         assert subsequent["neural_decisions"]
         for _ in range(380):
             current = client.post(endpoint + "/step").json()
@@ -114,7 +113,8 @@ def test_neural_simulation_controls_dispatch_charging_and_movement(
         assert current["metrics"]["replans"] == current["metrics"]["executed_collisions"] == 0
 
         end = client.get("/api/neural").json()
-        assert end["updates"] > 1
+        assert end["updates"] == 0 and end["id"] == model
+        assert end["learned_samples"] >= current["neural_learned_samples"] > 0
         reset = client.post(endpoint + "/reset").json()
         assert reset["tick"] == 0 and reset["neural_decisions"] == []
         assert reset["config"]["neural_model_id"] == end["id"]
@@ -129,7 +129,7 @@ def test_neural_simulation_controls_dispatch_charging_and_movement(
         assert new["neural_learned_samples"] == end["learned_samples"]
 
 
-def test_failed_checkpoint_keeps_previous_weights(
+def test_live_experience_is_stored_without_changing_weights(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = Repository(f"sqlite:///{tmp_path}/retry.db")
@@ -143,15 +143,18 @@ def test_failed_checkpoint_keeps_previous_weights(
 
     with monkeypatch.context() as control:
         control.setattr(repo, "save", failed_save)
-        assert learner.learn(samples) is None
-        assert learner.current() is base and learner.summary()["updates"] == 0
-    learned = learner.learn(samples)
-    assert learned and learned.id != base.id
-    assert any(
-        not np.array_equal(before[0], after[0])
-        for before, after in zip(base.layers, learned.layers, strict=True)
+        assert learner.learn(samples, "layout-a") is None
+        assert learner.summary()["learned_samples"] == 0
+    served = learner.learn(samples, "layout-a")
+    assert served is base
+    assert all(
+        np.array_equal(before[0], after[0])
+        for before, after in zip(base.layers, learner.current().layers, strict=True)
     )
-    assert learner.summary()["updates"] == 1
+    summary = learner.summary()
+    assert summary["updates"] == 0
+    assert summary["learned_samples"] == 1 and summary["replay_layouts"] == 1
+    assert [x.reward for x in live_replay(repo)["layout-a"]] == [-1.0]
     repo.engine.dispose()
 
 
@@ -194,7 +197,8 @@ def test_repeated_training_restarts_and_stops(
         model_id = current["config"]["neural_model_id"]
         outcome = current["training_loop"]["last_result"]
         assert outcome["checkpoint"] == ("saved" if should_complete else "kept")
-        assert (model_id != initial["config"]["neural_model_id"]) is should_complete
+        assert model_id == initial["config"]["neural_model_id"]
+        assert outcome["model_updates"] == 0
         assert repo.list("neural_scenario_best") == []
 
         for _ in range(300):
@@ -410,7 +414,7 @@ def test_shared_training_uses_separate_layouts_and_protects_each_map() -> None:
         assert not protects([old.model_copy(update=regression)], [old])
 
 
-def test_live_runs_share_learning_across_custom_and_generated_maps(tmp_path: Path) -> None:
+def test_live_runs_feed_verified_training_and_adopt_verified_models(tmp_path: Path) -> None:
     repository = Repository(f"sqlite:///{tmp_path}/shared.db")
     Base.metadata.create_all(repository.engine)
     packaged = load_policy()
@@ -422,11 +426,6 @@ def test_live_runs_share_learning_across_custom_and_generated_maps(tmp_path: Pat
     ]
     generated = generate(GeneratorRequest(width=17, height=13, seed=9342, robot_count=2, task_count=3))
     generated.config.move_energy = 0.7
-    archived_score = AttemptScore(
-        completed=1, ticks=1, finished=True, stalled=False,
-        passage_wait=[0, 0], longest_wait=[0, 0], depleted_robots=0,
-    )
-    consider(repository, scenario_key(custom), packaged, archived_score)
     row = {"round": 1, "model": bootstrap.artifact, "latest": {"accepted": bootstrap.id}}
     assert save_round(repository, 0, row)
     assert not save_round(repository, 0, row)
@@ -442,20 +441,13 @@ def test_live_runs_share_learning_across_custom_and_generated_maps(tmp_path: Pat
         assert initial_model == bootstrap.id
         client.post(path + "/step").raise_for_status()
         state = client.post(path + "/pause").raise_for_status().json()
-        updated_model = state["config"]["neural_model_id"]
-        assert updated_model != initial_model
+        # Live experience never edits the served weights.
+        assert state["config"]["neural_model_id"] == bootstrap.id
         assert client.get("/api/neural").raise_for_status().json()["replay_layouts"] == 1
 
         path, new_model = open_run(client, generated)
-        assert new_model == updated_model
-        from_generator = Experience((0.0,) * FEATURE_COUNT, 0.5)
-        newer = {
-            "round": 2, "model": packaged.artifact, "latest": {"accepted": packaged.id},
-            "live_experience": [{
-                "layout": "generated-by-worker",
-                "samples": [{"values": from_generator.values, "reward": from_generator.reward}],
-            }],
-        }
+        assert new_model == bootstrap.id
+        newer = {"round": 2, "model": packaged.artifact, "latest": {"accepted": packaged.id}}
         assert save_round(repository, 1, newer)
         assert not save_round(repository, 1, row)
         client.post(path + "/speed", json={"speed": 512}).raise_for_status()
@@ -465,20 +457,23 @@ def test_live_runs_share_learning_across_custom_and_generated_maps(tmp_path: Pat
             if attempt is not None:
                 break
             time.sleep(0.01)
-        assert attempt and attempt["status"] == "COMPLETED" and attempt["model_updates"] > 0
+        assert attempt and attempt["status"] == "COMPLETED"
+        assert attempt["checkpoint"] == "saved"
+        assert client.get(path).json()["config"]["neural_model_id"] == packaged.id
         client.post(path + "/training-stop").raise_for_status()
         latest = client.get("/api/neural").raise_for_status().json()
-        assert latest["id"] not in {updated_model, packaged.id}
-        assert latest["replay_layouts"] == 3
-        assert open_run(client, custom)[1] == latest["id"]
+        assert latest["id"] == packaged.id and latest["updates"] == 1
+        assert latest["replay_layouts"] == 2
+        assert open_run(client, custom)[1] == packaged.id
         record = repository.get("neural_policy", "live")
-        assert record is not None and record["generated_round"] == 2
-        assert record["replay"]["generated-by-worker"][0]["reward"] == 0.5
-        assert NeuralPolicy(record["model"]).charging_weights == bootstrap.charging_weights
+        assert record is not None and record["adopted_round"] == 2
+        memories = live_memories(repository)
+        assert len(memories) == 2 and all(m.motion or m.dispatch for m in memories)
+        assert {m.source_layout for m in memories} == set(record["replay"])
 
     with TestClient(create_app(repository)) as client:
-        assert open_run(client, generated)[1] == latest["id"]
-        assert client.get("/api/neural").raise_for_status().json()["replay_layouts"] == 3
+        assert open_run(client, generated)[1] == packaged.id
+        assert client.get("/api/neural").raise_for_status().json()["replay_layouts"] == 2
 
 
 def test_aisle_learning_fits_wait_scores_without_changing_passage_decisions() -> None:

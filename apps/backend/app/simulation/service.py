@@ -28,6 +28,7 @@ class SimulationSession:
         self.retry_samples: list[Experience] = []
         self.last_update_tick = 0
         self.attempt_updates = 0
+        self.attempt_samples = 0
         self.training_invalid = False
         self.restart_training_at: float | None = None
         scenario = scenario.model_copy(deep=True)
@@ -72,16 +73,18 @@ class SimulationSession:
         self.last_update_tick = state.tick
         fresh = experience.drain()
         samples = (self.retry_samples + ([] if self.training_invalid else fresh))[-640:]
+        previous = self.engine.state.config.neural_model_id
         if not samples:
-            self.sync_policy()
-            return
-        policy = await asyncio.to_thread(self.online.learn, samples, self.layout)
-        if not policy:
-            self.retry_samples = samples
-            return
-        self.retry_samples = []
-        self.attempt_updates += 1
+            await asyncio.to_thread(self.online.refresh)
+        else:
+            if not await asyncio.to_thread(self.online.learn, samples, self.layout):
+                self.retry_samples = samples
+                return
+            self.retry_samples = []
+            self.attempt_samples += len(samples)
         self.sync_policy()
+        if previous is not None and self.engine.state.config.neural_model_id != previous:
+            self.attempt_updates += 1
 
     def reset_engine(self, training: TrainingLoop | None = None) -> None:
         previous = self.engine.state
@@ -92,6 +95,7 @@ class SimulationSession:
         )
         self.last_update_tick = 0
         self.attempt_updates = 0
+        self.attempt_samples = 0
         self.training_invalid = False
         self.motion_frames.clear()
         self.restart_training_at = None
@@ -127,7 +131,7 @@ class SimulationSession:
                 "invalid_run"
                 if self.training_invalid
                 else "saved"
-                if self.attempt_updates
+                if self.attempt_samples
                 else "kept"
             ),
             error=state.error,

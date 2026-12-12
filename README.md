@@ -77,11 +77,11 @@ V jednom prostředí vytvořte PostgreSQL a dvě služby z GitHubu. Backend pou�
 
 V **Strojové učení → Otevřít ukázkový sklad** spustíte simulaci, ve které neuronová síť vybírá úkoly, nabíječky a jednotlivé kroky robotů. Stejné řízení používají vlastní i vygenerované sklady. Simulátor vykonává povolené akce a kontroluje průchodnost, kolize a energii.
 
-Flotila používá jeden společný model. Běžná simulace i **samoběžný trénink** do něj přidávají zkušenosti z pohybu, přeprav, čekání a nabíjení. Síť se během jízdy aktualizuje každých 64 kroků, pokud má nové zkušenosti. Nové a restartované běhy přebírají aktuální váhy. Vzorky z různých map a společné váhy zůstávají v PostgreSQL i po restartu aplikace. Na stránce **Strojové učení** uvidíte použitý model i počet aktualizací a map v paměti tréninku.
+Flotila používá jeden společný model. Běžná simulace i **samoběžný trénink** každých 64 kroků ukládají zkušenosti z pohybu a přeprav, ale váhy sítě přímo nemění. Váhy mění jen ověřovací trénink níže: nový model přijme, až když na dosud neviděných vygenerovaných skladech nezhorší žádnou mapu. Běžící i nové simulace pak ověřený model převezmou. Zkušenosti z posledních 16 map a převzatý model zůstávají v PostgreSQL i po restartu aplikace. Na stránce **Strojové učení** uvidíte použitý model i počet aktualizací a map v paměti tréninku.
 
 Každý běh má ve výchozím nastavení limit 4 000 kroků. V JSON konfiguraci scénáře ho lze změnit polem `config.max_ticks`. Samoběžný trénink po dosažení limitu ukončí pokus a spustí další se stejným limitem.
 
-Doplňkový proces můžete spustit souběžně s aplikací. Vyhodnocuje další vygenerované mapy a při průběžném učení doplňuje zkušenosti z živých jízd. Po zastavení naváže na poslední kolo uložené v PostgreSQL. `--rounds 1` vyhodnotí jedno kolo a `--dry-run` vynechá ukládání výsledků do databáze.
+Ověřovací trénink běží jako samostatný proces souběžně s aplikací. V každém kole vygeneruje 7 různých skladů, přidá k nim zkušenosti z živých jízd, navrhne kandidáty a ověří je na dalších neviděných skladech. Po zastavení naváže na poslední kolo uložené v PostgreSQL. `--rounds 1` vyhodnotí jedno kolo a `--dry-run` vynechá ukládání výsledků do databáze.
 
 ```bash
 cd apps/backend

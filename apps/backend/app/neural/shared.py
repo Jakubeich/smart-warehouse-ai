@@ -18,15 +18,17 @@ from app.core.generator import GeneratorRequest, generate, layout_key
 from app.domain.models import NO_PROGRESS_TICK_LIMIT, Model, Scenario
 from app.neural.coordination import CoordinationWeights, QueueTrigger
 from app.neural.online import (
+    MOTION_FEATURE,
+    UPDATE_TICKS,
+    ExperienceBuffer,
+    OnlineLearning,
+    live_replay,
+)
+from app.neural.online import (
     SHARED_TRAINING_KEY as RECORD_KEY,
 )
 from app.neural.online import (
     SHARED_TRAINING_KIND as RECORD_KIND,
-)
-from app.neural.online import (
-    UPDATE_TICKS,
-    ExperienceBuffer,
-    OnlineLearning,
 )
 from app.neural.policy import NeuralPolicy, narrow_passage_cells
 from app.neural.training import (
@@ -363,11 +365,24 @@ def comparison_results(jobs: Sequence[Future[Rollout] | MapResult]) -> list[MapR
     return [job if isinstance(job, MapResult) else job.result().result for job in jobs]
 
 
+def live_memories(repository: Repository) -> list[TrainingMemory]:
+    """Live-run experience as training input; candidates are still gated on generated maps."""
+    return [
+        TrainingMemory(
+            source_layout=layout,
+            motion=[sample for sample in samples if sample.values[MOTION_FEATURE]],
+            dispatch=[sample for sample in samples if not sample.values[MOTION_FEATURE]],
+        )
+        for layout, samples in live_replay(repository).items()
+    ]
+
+
 def train_round(
     pool: ProcessPoolExecutor,
     parent: NeuralPolicy,
     index: int,
     replay: Sequence[TrainingMemory] = (),
+    live: Sequence[TrainingMemory] = (),
 ) -> tuple[NeuralPolicy | None, dict[str, Any], list[TrainingMemory]]:
     excluded: set[str] = set()
     batch_span = len(LAYOUTS) * 100
@@ -379,7 +394,7 @@ def train_round(
     before = [entry.result for entry in examples]
     jobs = [
         (candidate, compare_batch(pool, parent, candidate, training, before))
-        for candidate in proposals(parent, [*replay, *samples], index)
+        for candidate in proposals(parent, [*replay, *samples, *live], index)
     ]
     screened = [(model, comparison_results(tasks)) for model, tasks in jobs]
     ranked = sorted(
@@ -413,6 +428,7 @@ def train_round(
         "baseline": parent.id,
         "accepted": winner.id if winner else None,
         "maps_in_replay": len(replay),
+        "live_layouts": len(live),
         "reused_passage_results": reused,
         "training_baseline": serialize(before),
         "validation_baseline": serialize(validation_before),
@@ -448,11 +464,14 @@ def main() -> None:
     start = record.get("model") or record.get("seed_model")
     parent = NeuralPolicy(start) if start else online.current()
     record.setdefault("seed_model", parent.artifact)
+    # Live experience now flows from the app to this worker, not back.
+    record.pop("live_experience", None)
     replay = [TrainingMemory.model_validate(raw) for raw in record.get("replay", [])]
     index = previous_round
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         while args.continuous or index < previous_round + args.rounds:
-            winner, report, replay = train_round(pool, parent, index, replay=replay)
+            live = live_memories(repository)
+            winner, report, replay = train_round(pool, parent, index, replay=replay, live=live)
             print(json.dumps(report), flush=True)
             index += 1
             if winner:
@@ -462,17 +481,6 @@ def main() -> None:
                 round=index,
                 latest=report,
                 replay=[m.model_dump(mode="json") for m in replay],
-                live_experience=[
-                    {
-                        "layout": memory.source_layout,
-                        "samples": [
-                            {"values": sample.values, "reward": sample.reward}
-                            for sample in (*memory.motion, *memory.dispatch)
-                        ],
-                    }
-                    for memory in replay[-len(LAYOUTS) :]
-                    if memory.source_layout is not None
-                ],
             )
             if not args.dry_run and not save_round(repository, index - 1, record):
                 parser.exit(1, "Another training process has already published this round.\n")

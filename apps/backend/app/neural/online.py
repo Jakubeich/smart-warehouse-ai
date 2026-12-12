@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.neural.policy import KINDS, NeuralPolicy, load_policy, overview, weight_id
+from app.neural.policy import KINDS, NeuralPolicy, load_policy, overview
 from app.persistence.database import Repository
 
 UPDATE_TICKS = 64
@@ -101,7 +101,12 @@ def update(
 
 
 class OnlineLearning:
-    """One serialized, durable learner for all live simulations in the app."""
+    """Collect live experience and serve only the verified shared fleet model.
+
+    Live runs never change weights directly. Their samples are stored per layout for the
+    shared training worker, which accepts a candidate only after it does not regress on
+    any held-out generated map. Sessions adopt each newly verified model.
+    """
 
     def __init__(self, repository: Repository):
         self.repository = repository
@@ -110,25 +115,25 @@ class OnlineLearning:
         self.updates = 0
         self.samples = 0
         self.replay: dict[str, list[Experience]] = {}
-        self.generated_round = 0
+        self.adopted_round = 0
         self.lock = Lock()
 
     def restore(self, bootstrap: NeuralPolicy | None = None) -> None:
         checkpoint = self.repository.get("neural_policy", "live")
         if checkpoint and checkpoint["initial_model_id"] == self.seed.id:
-            if bootstrap is not None and "replay" not in checkpoint:
-                self._policy = bootstrap
-                return
-            self._policy = NeuralPolicy(checkpoint["model"])
-            self.updates = checkpoint["updates"]
             self.samples = checkpoint["samples"]
             self.replay = {
                 layout: read_experiences(samples)
                 for layout, samples in checkpoint.get("replay", {}).items()
             }
-            self.generated_round = checkpoint.get("generated_round", 0)
-        elif bootstrap is not None:
+            if "adopted_round" in checkpoint:
+                self._policy = NeuralPolicy(checkpoint["model"])
+                self.updates = checkpoint["updates"]
+                self.adopted_round = checkpoint["adopted_round"]
+        # Older checkpoints held unverified online updates; serve a verified model instead.
+        if bootstrap is not None and self.adopted_round == 0:
             self._policy = bootstrap
+        self.refresh()
 
     def current(self) -> NeuralPolicy:
         with self.lock:
@@ -149,61 +154,74 @@ class OnlineLearning:
         base = overview()
         return {**base, **self.summary()}
 
-    def learn(self, samples: list[Experience], layout: str | None = None) -> NeuralPolicy | None:
+    def _checkpoint(
+        self, policy: NeuralPolicy, updates: int, samples: int,
+        replay: dict[str, list[Experience]], adopted_round: int,
+    ) -> None:
+        self.repository.save(
+            "neural_policy",
+            "live",
+            {
+                "initial_model_id": self.seed.id,
+                "updates": updates,
+                "samples": samples,
+                "model": policy.artifact,
+                "replay": {
+                    key: [{"values": sample.values, "reward": sample.reward} for sample in examples]
+                    for key, examples in replay.items()
+                },
+                "adopted_round": adopted_round,
+            },
+        )
+
+    def _verified(self) -> tuple[int, NeuralPolicy] | None:
+        record = self.repository.get(SHARED_TRAINING_KIND, SHARED_TRAINING_KEY)
+        if not record or not record.get("model") or record["round"] <= self.adopted_round:
+            return None
+        return record["round"], NeuralPolicy(record["model"])
+
+    def refresh(self) -> NeuralPolicy | None:
+        """Adopt a model published by the shared trainer since the last check."""
         with self.lock:
             try:
+                verified = self._verified()
+                if verified is None:
+                    return self._policy
+                adopted_round, policy = verified
+                updates = self.updates + (policy.id != self._policy.id)
+                self._checkpoint(policy, updates, self.samples, self.replay, adopted_round)
+            except SQLAlchemyError:
+                logging.getLogger("warehouse").warning("Verified model check failed; will retry")
+                return None
+            self._policy, self.updates, self.adopted_round = policy, updates, adopted_round
+            return policy
+
+    def learn(self, samples: list[Experience], layout: str) -> NeuralPolicy | None:
+        """Store live samples for verified training and return the model to serve."""
+        with self.lock:
+            try:
+                policy, updates, adopted_round = self._policy, self.updates, self.adopted_round
+                verified = self._verified()
+                if verified is not None:
+                    adopted_round, adopted = verified
+                    updates += adopted.id != policy.id
+                    policy = adopted
                 replay = self.replay.copy()
-                generated_round = self.generated_round
-                new_samples = len(samples)
-                batch = samples
-                if layout is not None:
-                    generated = self.repository.get(SHARED_TRAINING_KIND, SHARED_TRAINING_KEY)
-                    if generated and generated["round"] > generated_round:
-                        generated_round = generated["round"]
-                        for item in generated.get("live_experience", []):
-                            examples = read_experiences(item["samples"])
-                            if examples:
-                                remember_layout(replay, item["layout"], examples)
-                                new_samples += len(examples)
-                    remember_layout(replay, layout, samples)
-                    batch = [sample for examples in replay.values() for sample in examples]
-                layers = update(self._policy, self.seed, batch, rate=0.001 if layout else 0.003)
-                artifact = {
-                    **self._policy.artifact,
-                    "id": weight_id(
-                        layers,
-                        self._policy.artifact.get("passage_weights"),
-                        self._policy.waiting_weights,
-                        self._policy.charging_weights,
-                        self._policy.coordination_weights,
-                    ),
-                    "layers": layers,
-                }
-                policy = NeuralPolicy(artifact)
-                self.repository.save(
-                    "neural_policy",
-                    "live",
-                    {
-                        "initial_model_id": self.seed.id,
-                        "updates": self.updates + 1,
-                        "samples": self.samples + new_samples,
-                        "model": artifact,
-                        "replay": {
-                            key: [
-                                {"values": sample.values, "reward": sample.reward}
-                                for sample in examples
-                            ]
-                            for key, examples in replay.items()
-                        },
-                        "generated_round": generated_round,
-                    },
-                )
+                remember_layout(replay, layout, samples)
+                self._checkpoint(policy, updates, self.samples + len(samples), replay, adopted_round)
             except SQLAlchemyError:
                 logging.getLogger("warehouse").warning("Neural checkpoint save failed; will retry")
                 return None
-            self._policy = policy
-            self.updates += 1
-            self.samples += new_samples
+            self._policy, self.updates, self.adopted_round = policy, updates, adopted_round
+            self.samples += len(samples)
             self.replay = replay
-            self.generated_round = generated_round
             return policy
+
+
+def live_replay(repository: Repository) -> dict[str, list[Experience]]:
+    """Experience recorded by live runs, keyed by warehouse layout."""
+    checkpoint = repository.get("neural_policy", "live") or {}
+    return {
+        layout: read_experiences(samples)
+        for layout, samples in checkpoint.get("replay", {}).items()
+    }

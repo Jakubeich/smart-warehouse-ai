@@ -26,6 +26,7 @@ import {
 import { api, post, format } from "@/lib/api";
 import type { DashboardData, Scenario } from "@/types/domain";
 import { createRun } from "@/features/simulation/actions";
+import { ActiveSimulations } from "@/features/simulation/ActiveSimulations";
 export default function Dashboard() {
   const q = useQuery({
     queryKey: ["dashboard"],
@@ -59,6 +60,7 @@ export default function Dashboard() {
         </Button>
       </PageHeader>
       <ErrorPanel error={error} />
+      <ActiveSimulations />
       <section className="panel">
         <div className="panel-heading">
           <div>

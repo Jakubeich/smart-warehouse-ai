@@ -40,3 +40,45 @@ it("Czech input validation clears after the value is corrected", () => {
   fireEvent.input(input, { target: { value: "2" } });
   expect(input.checkValidity()).toBe(true);
 });
+
+it("lists every server simulation and stops one on request", async () => {
+  const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query");
+  const { MemoryRouter } = await import("react-router-dom");
+  const { ActiveSimulations } = await import(
+    "../src/features/simulation/ActiveSimulations"
+  );
+  const runs = [
+    {
+      id: "a", name: "Uličky", status: "RUNNING", tick: 945, speed: 512,
+      robots: 12, tasks: 120, completed_tasks: 34,
+      training: { active: true, attempt: 2, finished_attempts: 1, best_completed_tasks: 98 },
+    },
+  ];
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === "DELETE") {
+      runs.length = 0;
+      return new Response(null, { status: 204 });
+    }
+    expect(url).toBe("/api/simulations");
+    return new Response(JSON.stringify(runs), { status: 200 });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter>
+        <ActiveSimulations />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByText(/úkoly 34\/120/)).toBeVisible();
+  expect(screen.getByText(/pokus 2, nejvíce 98 úkolů/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Ukončit simulaci Uličky" }));
+  expect(
+    await screen.findByText("Na serveru teď neběží žádná simulace."),
+  ).toBeVisible();
+  expect(fetchMock).toHaveBeenCalledWith(
+    "/api/simulations/a",
+    expect.objectContaining({ method: "DELETE" }),
+  );
+  vi.unstubAllGlobals();
+});

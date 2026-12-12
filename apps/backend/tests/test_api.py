@@ -46,6 +46,11 @@ def test_rest_websocket_and_persistence(tmp_path: Path) -> None:
                 break
         assert state["status"] == "COMPLETED", state
         assert client.get("/api/runs").json()[0]["metrics"]["completed_tasks"] == 1
+        [listed] = client.get("/api/simulations").json()
+        assert listed["id"] == sid and listed["status"] == "COMPLETED"
+        assert listed["completed_tasks"] == listed["tasks"] == 1
+        assert listed["robots"] == len(scene["robots"]) and listed["speed"] == 512
+        assert listed["training"] is None
         task = dict(scene["tasks"][0], id="new-task")
         response = client.post(f"/api/simulations/{sid}/tasks", json=task)
         assert response.status_code == 201

@@ -185,6 +185,8 @@ def test_repeated_training_restarts_and_stops(
         client.post(endpoint + "/speed", json={"speed": 512}).raise_for_status()
         first = client.post(endpoint + "/training-start").raise_for_status().json()
         assert first["training_loop"]["attempt"] == 1 and first["status"] == "RUNNING"
+        [listed] = client.get("/api/simulations").raise_for_status().json()
+        assert listed["training"]["active"] is True and listed["training"]["attempt"] == 1
 
         for _ in range(300):
             current = client.get(endpoint).raise_for_status().json()

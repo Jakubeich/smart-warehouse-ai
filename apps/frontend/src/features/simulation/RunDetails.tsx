@@ -67,7 +67,7 @@ export function RunDetails({ simulation: s }: { simulation: Simulation }) {
                   <strong>{s.neural_rejections}</strong>
                 </div>
                 <div className="detail-row">
-                  <span>Automatické aktualizace vah</span>
+                  <span>Převzaté ověřené modely</span>
                   <strong>{format(s.neural_updates)}</strong>
                 </div>
               </>

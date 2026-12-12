@@ -6,7 +6,7 @@ import { translateMessage } from "@/lib/i18n";
 import type { Simulation } from "@/types/domain";
 
 const checkpointLabels = {
-  saved: "Společný model aktualizován",
+  saved: "Zkušenosti uloženy pro ověřený trénink",
   kept: "Bez nových zkušeností",
   changed_scenario: "Scénář se během pokusu změnil",
   invalid_run: "Pokus nebylo možné vyhodnotit",

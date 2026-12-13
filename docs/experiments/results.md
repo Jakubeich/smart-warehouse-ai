@@ -49,4 +49,4 @@ Samostatná integrační kontrola výchozího seed 42 (max 1 500 ticků, plánov
 | Medium, 24 úkolů | COMPLETED, 461 ticků | COMPLETED, 461 ticků | COMPLETED, 459 ticků |
 | Large, 40 úkolů | COMPLETED, 711 ticků | COMPLETED, 712 ticků | TIMEOUT v ticku 188, 13 úkolů dokončeno |
 
-Velký online CBS run nedokazuje neřešitelnost; vyčerpal nastavený limit. Tyto end-to-end kontroly nejsou součástí 96 runů A–F. Jejich kompletní reprodukční příkaz a limity odpovídají implementačnímu plánu; při jiném zatížení stroje se okamžik timeoutu může změnit.
+Velký online CBS run nedokazuje neřešitelnost; vyčerpal nastavený limit. Tyto end-to-end kontroly nejsou součástí 96 runů A–F. Při jiném zatížení stroje se okamžik timeoutu může změnit.

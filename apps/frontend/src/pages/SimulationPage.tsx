@@ -56,6 +56,8 @@ import {
 import { createRun, control } from "@/features/simulation/actions";
 import { EntityInspector } from "@/features/simulation/EntityInspector";
 import { RunDetails } from "@/features/simulation/RunDetails";
+import { SimulationLearning } from "@/features/simulation/SimulationLearning";
+import { RenderBoundary } from "@/renderers/shared/RenderBoundary";
 import { TrainingSummary } from "@/features/simulation/TrainingSummary";
 import { WarehouseViewport } from "@/renderers/WarehouseViewport";
 import { robotColors } from "@/renderers/shared/scene";
@@ -480,6 +482,17 @@ export default function SimulationPage() {
               </div>
             </div>
           </section>
+          <RenderBoundary
+            fallback={
+              <section className="panel">
+                <p className="panel-empty">
+                  Panel učení se nepodařilo zobrazit. Simulace běží dál.
+                </p>
+              </section>
+            }
+          >
+            <SimulationLearning simulation={s} />
+          </RenderBoundary>
           <RunDetails simulation={s} />
           <Sheet open={inspector} onOpenChange={setInspector}>
             <SheetContent className="overflow-y-auto">

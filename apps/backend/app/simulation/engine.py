@@ -1,5 +1,6 @@
 """Pure synchronous tick engine; no wall clock pacing, network, database or renderer."""
 
+import random
 from collections import deque
 from dataclasses import asdict, dataclass
 from math import atan2, degrees
@@ -28,16 +29,15 @@ from app.domain.models import (
 )
 from app.learning.features import FEATURE_NAMES, FEATURE_VERSION, features, geometric_eta
 from app.learning.model import EtaModel
-from app.neural.coordination import CoordinationWeights, simultaneous_moves
-from app.neural.online import Experience, ExperienceBuffer
+from app.neural.online import GOAL_BONUS, STEP_COST, TRAFFIC_PENALTY, ExperienceBuffer
 from app.neural.policy import (
     DISPATCH_AGE_CAP,
     Action,
     Policy,
     dispatch_actions,
+    joint_moves,
     load_policy,
     motion_actions,
-    narrow_passage_cells,
     resolve_moves,
 )
 from app.scheduling.assignment import assign, feasible
@@ -71,19 +71,27 @@ class Engine:
         *,
         policy: Policy | None = None,
         experience: ExperienceBuffer | None = None,
+        exploration: float = 0.0,
+        exploration_seed: int = 0,
     ):
         self.policy = (policy or load_policy()) if scenario.config.control == "neural" else None
         if self.policy and scenario.config.neural_model_id not in {None, self.policy.id}:
             raise ValueError("Požadovaná verze neuronové sítě není dostupná.")
         self.experience = experience
+        # Exploration lets the network try a non-greedy action and learn from the outcome.
+        # It uses its own seeded generator, so a run stays reproducible for given weights.
+        self.exploration = exploration if experience is not None else 0.0
+        self.random = random.Random(exploration_seed)
         self.visits: dict[str, deque[Point]] = {r.id: deque(maxlen=12) for r in scenario.robots}
         self.motion_waits: dict[str, int] = {}
         self.motion_grid: Grid | None = None
-        self.charging_grid: Grid | None = None
         self.neural_charging: set[str] = set()
+        # How often the executed step was the network's own top-ranked choice; the rest
+        # were changed by exploration or by resolving conflicting proposals.
+        self.motion_decisions = 0
+        self.motion_followed = 0
+        self.motion_explored = 0
         self.last_delivery_tick = 0
-        self.coordination_until = 0
-        self.active_coordination: CoordinationWeights | None = None
         if self.policy is None and scenario.config.scheduler == "learned" and predictor is None:
             raise ValueError("ML přiřazování vyžaduje natrénovaný model.")
         self.predictor = predictor
@@ -127,7 +135,6 @@ class Engine:
             r.home = r.home or r.position
             r.path = [r.position]
         self.grid = Grid(self.state.warehouse)
-        self.narrow_passages = narrow_passage_cells(self.state.warehouse)
         self.dirty = True
         self.stalled_ticks = 0
         self.repeated_fleet_states: dict[tuple[object, ...], int] = {}
@@ -276,6 +283,12 @@ class Engine:
                     claimed_goals.add(target)
                     self.dirty = True
 
+    def _explore(self, count: int) -> int | None:
+        """Index of a uniformly chosen candidate, or None to act greedily."""
+        if count > 1 and self.exploration and self.random.random() < self.exploration:
+            return self.random.randrange(count)
+        return None
+
     def _neural_dispatch(self) -> None:
         assert self.policy is not None
         s = self.state
@@ -285,88 +298,46 @@ class Engine:
             for task in s.tasks
             if task.status in {TaskStatus.ASSIGNED, TaskStatus.IN_PROGRESS}
             for p in (task.pickup, task.dropoff)
-            if p == task.dropoff
-            or task.status == TaskStatus.ASSIGNED
-            or self.active_coordination is None
-            or not self.active_coordination.release_pickups
         }
         goals = {r.goal for r in s.robots if r.goal is not None}
         occupants = {r.position for r in s.robots}
-        charging_weights = getattr(self.policy, "charging_weights", None)
-        redirect: dict[str, Point] = {}
-        charging_grid = None
-        if charging_weights is not None:
-            reserve, _, _, retry, _ = charging_weights
-            blocked_goals = {
-                r.position
-                for r in s.robots
-                if r.mode == "OFFLINE" or r.battery + 1e-9 < s.config.move_energy
-            }
-            if retry:
-                for r in s.robots:
-                    goal = r.goal
-                    if r.id not in self.neural_charging or goal is None or goal == r.position:
-                        continue
-                    remaining = self.grid.distance(r.position, goal)
-                    if r.battery + 1e-9 < s.config.move_energy:
-                        continue
-                    margin = (
-                        r.battery - remaining * s.config.move_energy
-                        if remaining is not None
-                        else -1
-                    )
-                    if (
-                        goal in blocked_goals
-                        or margin < reserve / 2
-                        or (margin < reserve and self.motion_waits.get(r.id, 0) >= retry)
-                    ):
-                        redirect[r.id] = goal
-            if redirect or any(r.mode == "IDLE" for r in s.robots):
-                occupied_route = blocked_goals | {
-                    r.position for r in s.robots if r.mode == "CHARGE" or r.service_remaining
-                }
-                if (
-                    self.charging_grid is None
-                    or self.charging_grid.blocked != self.grid.blocked | occupied_route
-                ):
-                    self.charging_grid = Grid(s.warehouse, set(s.obstacles) | occupied_route)
-                charging_grid = self.charging_grid
-        available = [
-            r for r in sorted(s.robots, key=lambda r: r.id) if r.mode == "IDLE" or r.id in redirect
-        ]
-        # Rank actions for all available robots in one batch, then claim
-        # robots and stations in score order.
-        candidates = [
-            (robot, action)
-            for robot in available
-            for action in dispatch_actions(
-                s,
-                self.grid,
-                robot,
-                pending,
-                stations,
-                goals,
-                occupants - {robot.position},
-                charging_grid=charging_grid,
-                current_charge=redirect.get(robot.id),
+        available = [r for r in sorted(s.robots, key=lambda r: r.id) if r.mode == "IDLE"]
+        options = {
+            robot.id: dispatch_actions(
+                s, self.grid, robot, pending, stations, goals, occupants - {robot.position}
             )
-        ]
+            for robot in available
+        }
+        candidates = [(robot, action) for robot in available for action in options[robot.id]]
         if not candidates:
             return
+        # Rank actions for all available robots in one batch, then claim
+        # robots and stations in score order. Each robot acts only when the
+        # network scores an action above its own idle option.
         scores = self.policy.scores([action for _, action in candidates])
+        by_robot: dict[str, dict[int, float]] = {}
+        for (robot, action), score in zip(candidates, scores, strict=True):
+            by_robot.setdefault(robot.id, {})[id(action)] = score
+        for robot in available:
+            explored = self._explore(len(options[robot.id]))
+            if explored is not None:
+                peak = max(by_robot[robot.id].values())
+                by_robot[robot.id][id(options[robot.id][explored])] = peak + 1.0
+        adjusted = [by_robot[robot.id][id(action)] for robot, action in candidates]
         best_idle = {
             robot.id: score
-            for (robot, action), score in zip(candidates, scores, strict=True)
+            for (robot, action), score in zip(candidates, adjusted, strict=True)
             if action.kind == "idle"
         }
         chosen_robots = set()
-        ranked = sorted(zip(scores, candidates, strict=True), key=lambda pair: -pair[0])
-        for score, (robot, action) in ranked:
-            if robot.id in chosen_robots or score <= best_idle[robot.id]:
+        ranked = sorted(zip(adjusted, scores, candidates, strict=True), key=lambda entry: -entry[0])
+        for rank_score, score, (robot, action) in ranked:
+            if robot.id in chosen_robots:
                 continue
-            previous_charge = redirect.get(robot.id)
-            if previous_charge == action.target:
+            if action.kind == "idle":
                 chosen_robots.add(robot.id)
+                continue
+            if rank_score <= best_idle[robot.id]:
                 continue
             if action.task:
                 if {action.task.pickup, action.task.dropoff} & (stations | goals):
@@ -384,7 +355,14 @@ class Engine:
                     )
                 elif action.kind == "charge":
                     distance += (robot.battery_capacity - robot.battery) / s.config.charging_rate
-                self.experience.dispatch_started(robot.id, action.values, s.tick, distance + 1)
+                choices = options[robot.id]
+                self.experience.dispatch_started(
+                    robot.id,
+                    tuple(choice.values for choice in choices),
+                    choices.index(action),
+                    s.tick,
+                    distance + 1,
+                )
             s.neural_decisions.append(
                 NeuralDecision(
                     robot_id=robot.id,
@@ -407,57 +385,14 @@ class Engine:
                 self.set_status(robot, RobotStatus.MOVING_TO_PICKUP)
                 self.emit("TASK_ASSIGNED", f"{task.id} assigned to {robot.id}", task.id)
             else:
-                if previous_charge is not None:
-                    goals.discard(previous_charge)
                 robot.mode, robot.goal = "RETURN", action.target
                 if action.kind == "charge":
                     self.neural_charging.add(robot.id)
                 self.set_status(robot, RobotStatus.WAITING)
             goals.add(action.target)
 
-        if (
-            self.experience
-            and self.stalled_ticks
-            and not chosen_robots
-            and all(robot.mode in {"IDLE", "OFFLINE"} for robot in s.robots)
-        ):
-            # Waiting is negative feedback only when the whole fleet declined feasible work.
-            with_work = {robot.id for robot, action in candidates if action.task is not None}
-            for robot, action in candidates:
-                if action.kind == "idle" and robot.id in with_work:
-                    self.experience.dispatch.append(Experience(action.values, -0.4))
-
-    def _coordinate_traffic(self) -> None:
-        profile: CoordinationWeights | None = getattr(self.policy, "coordination_weights", None)
-        if profile is None:
-            self.active_coordination = None
-            return
-        s = self.state
-        if (
-            self.stalled_ticks >= profile.stalled_ticks
-            and s.metrics.completed_tasks >= profile.fraction_complete * len(s.tasks)
-        ):
-            self.coordination_until = max(self.coordination_until, s.tick + profile.duration)
-        if (
-            self.coordination_until
-            and profile.delivery_delay
-            and s.tick - self.last_delivery_tick >= profile.delivery_delay
-            and s.tick >= self.coordination_until + profile.cooldown
-        ):
-            self.coordination_until = s.tick + profile.duration
-        queue = profile.queue_trigger
-        if (
-            queue is not None
-            and s.metrics.completed_tasks >= queue.fraction_complete * len(s.tasks)
-            and s.tick >= self.coordination_until + profile.cooldown
-            and s.tick - self.last_delivery_tick >= queue.delivery_delay
-            and sum(streak >= queue.wait_ticks for streak in self.motion_waits.values())
-            >= queue.robots
-        ):
-            self.coordination_until = s.tick + profile.duration
-        self.active_coordination = profile if s.tick < self.coordination_until else None
-
-    def _neural_moves(self) -> tuple[dict[str, Point], list[Experience]]:
+    def _neural_moves(self) -> tuple[dict[str, Point], list[tuple[str, list[Action], int, int]]]:
+        """Each robot's ranked next cell, made compatible; returns the choices to learn from."""
         assert self.policy is not None
         s = self.state
         occupants = {r.position: r for r in s.robots}
@@ -473,9 +408,8 @@ class Engine:
         if self.motion_grid is None or self.motion_grid.blocked != blocked:
             self.motion_grid = Grid(s.warehouse, set(s.obstacles) | fixed)
         ranked: dict[str, list[tuple[float, Point]]] = {}
-        candidates: dict[str, dict[Point, Action]] = {}
-        profile = self.active_coordination
-        coordinating = bool(profile and (profile.movement or profile.progress or profile.revisit))
+        candidates: dict[str, list[Action]] = {}
+        greedy: dict[str, int] = {}
         for robot in s.robots:
             actions = motion_actions(
                 s,
@@ -484,54 +418,39 @@ class Engine:
                 robot,
                 occupants,
                 self.visits[robot.id],
-                narrow_passage=robot.position in self.narrow_passages,
-                wait_streak=self.motion_waits.get(robot.id, 0),
-                stalled_ticks=self.stalled_ticks,
-                coordinating=coordinating,
                 charging=robot.id in self.neural_charging,
             )
             if not actions:
                 continue
             scores = self.policy.scores(actions)
-            candidates[robot.id] = {action.target: action for action in actions}
-            ranked[robot.id] = sorted(
-                ((score, action.target) for score, action in zip(scores, actions, strict=True)),
-                key=lambda candidate: -candidate[0],
-            )
+            candidates[robot.id] = actions
+            order = sorted(range(len(actions)), key=lambda i: -scores[i])
+            greedy[robot.id] = order[0]
+            explored = self._explore(len(actions))
+            if explored is not None:
+                self.motion_explored += 1
+                order.remove(explored)
+                order.insert(0, explored)
+            ranked[robot.id] = [(scores[i], actions[i].target) for i in order]
         old = {robot.id: robot.position for robot in s.robots}
-        together = simultaneous_moves(old, ranked) if coordinating else None
-        if together is None:
+        joint = joint_moves(old, ranked)
+        if joint is None:
             new, rejected = resolve_moves(old, ranked)
         else:
-            new = together
+            new = joint
             rejected = sum(choices[0][1] != new[robot] for robot, choices in ranked.items())
         self.motion_waits = {
             rid: self.motion_waits.get(rid, 0) + 1 for rid in ranked if old[rid] == new[rid]
         }
         s.neural_rejections += rejected
-        feedback: list[Experience] = []
-        entered = {cell for rid, cell in new.items() if cell != old[rid]}
+        decisions = []
         for rid, choices in ranked.items():
-            if self.experience:
-                first = choices[0][1]
-                if first != new[rid] and first != old[rid]:
-                    feedback.append(Experience(candidates[rid][first].values, -0.7))
-                selected = candidates[rid][new[rid]]
-                if new[rid] != old[rid]:
-                    robot = occupants[old[rid]]
-                    reward = (
-                        1.0
-                        if new[rid] == robot.goal
-                        else 0.15 + 0.3 * selected.distance_gain - 0.6 * selected.recent_visits
-                    )
-                    # Credit giving way when a second robot actually used the vacated cell.
-                    if old[rid] in entered and (coordinating or selected.distance_gain <= 0):
-                        reward = max(reward, 0.55 - 0.2 * selected.recent_visits)
-                else:
-                    # A forced wait says nothing about the quality of the chosen action.
-                    reward = -0.1 if first == new[rid] and len(choices) > 1 else 0.0
-                if reward:
-                    feedback.append(Experience(selected.values, reward))
+            targets = [action.target for action in candidates[rid]]
+            first = targets.index(choices[0][1])
+            executed = targets.index(new[rid])
+            decisions.append((rid, candidates[rid], first, executed))
+            self.motion_decisions += 1
+            self.motion_followed += executed == greedy[rid]
             score = next(score for score, point in choices if point == new[rid])
             s.neural_decisions.append(
                 NeuralDecision(
@@ -541,7 +460,36 @@ class Engine:
                     score=score,
                 )
             )
-        return new, feedback
+        return new, decisions
+
+    def _learn_motion(
+        self,
+        old: dict[str, Point],
+        new: dict[str, Point],
+        decisions: list[tuple[str, list[Action], int, int]],
+    ) -> None:
+        """Reward each executed step by progress toward its goal minus the time it took."""
+        assert self.experience is not None
+        robots = {robot.id: robot for robot in self.state.robots}
+        for rid, actions, first, executed in decisions:
+            values = tuple(action.values for action in actions)
+            conflict = first != executed and actions[first].target != old[rid]
+            if conflict:
+                # The network proposed a move that would collide; it was not executed.
+                self.experience.conflict(values, first)
+            goal = robots[rid].goal
+            assert goal is not None
+            before = self.grid.distance(old[rid], goal)
+            after = self.grid.distance(new[rid], goal)
+            progress = float(before - after) if before is not None and after is not None else 0.0
+            arrived = new[rid] == goal
+            reward = (
+                progress
+                - STEP_COST
+                + (GOAL_BONUS if arrived else 0.0)
+                - (TRAFFIC_PENALTY if conflict else 0.0)
+            )
+            self.experience.motion(rid, values, executed, reward, arrived=arrived)
 
     def _plan(self) -> bool:
         s = self.state
@@ -598,14 +546,13 @@ class Engine:
         if s.status in {"COMPLETED", "FAILED", "STOPPED"}:
             return s
         old = {r.id: r.position for r in s.robots}
-        feedback: list[Experience] = []
+        decisions: list[tuple[str, list[Action], int, int]] = []
         if self.policy:
             since = perf_counter()
             s.neural_decisions = []
             s.neural_last_model_id = self.policy.id
-            self._coordinate_traffic()
             self._neural_dispatch()
-            new, feedback = self._neural_moves()
+            new, decisions = self._neural_moves()
             s.metrics.planning_time_ms += (perf_counter() - since) * 1000
         else:
             self._dispatch()
@@ -618,8 +565,8 @@ class Engine:
             if new[r.id] != r.position and r.battery + 1e-9 < s.config.move_energy:
                 self.fail(f"{r.id}: insufficient energy; transition rejected")
                 return s
-        if self.experience:
-            self.experience.motion.extend(feedback)
+        if self.experience and decisions:
+            self._learn_motion(old, new, decisions)
         s.tick += 1
         progressed = False
         for r in s.robots:
@@ -804,10 +751,7 @@ class Engine:
                 progress = previous
             self.training_route_progress[robot.id] = progress
             blocked += s.tick - progress.last_tick >= TRAINING_STALL_TICKS
-        return (
-            s.tick - self.last_delivery_tick >= TRAINING_STALL_TICKS
-            and blocked * 2 > available
-        )
+        return s.tick - self.last_delivery_tick >= TRAINING_STALL_TICKS and blocked * 2 > available
 
     def repeats_without_delivery(self) -> bool:
         s = self.state
@@ -821,29 +765,14 @@ class Engine:
             return False
 
         # Once ages stop changing dispatch scores, compare physical state and policy inputs.
-        profile = getattr(self.policy, "coordination_weights", None)
-        queue = profile.queue_trigger if profile else None
-        charging_weights = getattr(self.policy, "charging_weights", None)
-        waiting_weights = getattr(self.policy, "waiting_weights", None)
-        motion_wait_cap = max(
-            24,
-            queue.wait_ticks if queue else 0,
-            charging_weights[3] if charging_weights else 0,
-            waiting_weights[0] if waiting_weights else 0,
-        )
-        delivery_age_cap = max(
-            DISPATCH_AGE_CAP,
-            profile.delivery_delay if profile else 0,
-            queue.delivery_delay if queue else 0,
-        )
+        # Exploration makes a repeated state no proof of a loop.
+        if self.exploration:
+            return False
         signature = (
             self.policy.id if self.policy else None,
             self.stalled_ticks,
             self.dirty,
-            min(since_delivery, delivery_age_cap),
-            bool(self.coordination_until),
-            max(0, self.coordination_until - s.tick),
-            max(0, self.coordination_until + (profile.cooldown if profile else 0) - s.tick),
+            min(since_delivery, DISPATCH_AGE_CAP),
             tuple(
                 (
                     robot.position,
@@ -854,7 +783,7 @@ class Engine:
                     robot.battery,
                     robot.id in self.neural_charging,
                     min(robot.waiting, 100) if self.policy else robot.waiting,
-                    min(self.motion_waits.get(robot.id, 0), motion_wait_cap),
+                    min(self.motion_waits.get(robot.id, 0), 24),
                     tuple(self.visits[robot.id])
                     if self.policy
                     else tuple(robot.path[robot.path_index :]),

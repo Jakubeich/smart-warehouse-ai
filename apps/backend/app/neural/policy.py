@@ -6,6 +6,8 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from heapq import heappop, heappush
+from itertools import count
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -14,19 +16,15 @@ from numpy.typing import NDArray
 
 from app.domain.grid import Grid, manhattan
 from app.domain.models import (
-    NO_PROGRESS_TICK_LIMIT,
     CellType,
     Point,
     Robot,
     SimulationState,
     TransportTask,
-    Warehouse,
 )
-from app.neural.coordination import CoordinationWeights, QueueTrigger
-from app.scheduling.assignment import energy_needed
+from app.scheduling.assignment import INFEASIBLE, energy_needed, hungarian
 
 Mode = Literal["task", "charge", "park", "idle", "move"]
-ChargingWeights = tuple[float, float, float, int, float]
 KINDS = ("task", "charge", "park", "idle", "move")
 # Dispatch and motion share the network. Feature slots beyond the common
 # context are specific to their decision type.
@@ -44,23 +42,6 @@ class Action:
     target: Point
     values: tuple[float, ...]
     task: TransportTask | None = None
-    distance_gain: float = 0.0
-    recent_visits: float = 0.0
-    narrow_passage: bool = False
-    wait_streak: int = 0
-    charging: "ChargingFeatures | None" = None
-    stalled_ticks: int = 0
-    coordinating: bool = False
-
-
-@dataclass(frozen=True)
-class ChargingFeatures:
-    battery: float
-    travel_energy: float
-    nearest_energy: float
-    move_energy: float
-    continuing: bool
-    redirecting: bool = False
 
 
 class Policy(Protocol):
@@ -69,42 +50,25 @@ class Policy(Protocol):
     def scores(self, actions: Sequence[Action]) -> list[float]: ...
 
 
-def weight_id(
-    layers: list[dict[str, Any]],
-    passage_weights: list[float] | None = None,
-    waiting_weights: tuple[int, float] | None = None,
-    charging_weights: ChargingWeights | None = None,
-    coordination_weights: CoordinationWeights | None = None,
-) -> str:
-    payload: list[Any] = layers if passage_weights is None else [layers, passage_weights]
-    if waiting_weights is not None:
-        payload = [layers, passage_weights, waiting_weights]
-    if charging_weights is not None:
-        payload = [layers, passage_weights, waiting_weights, charging_weights]
-    if coordination_weights is not None:
-        # Preserve the hashes of checkpoints written before the optional queue trigger.
-        profile = (
-            coordination_weights[:-1] if coordination_weights[-1] is None else coordination_weights
-        )
-        payload = [layers, passage_weights, waiting_weights, charging_weights, profile]
-    digest = hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
+def weight_id(layers: list[dict[str, Any]]) -> str:
+    digest = hashlib.sha256(json.dumps(layers, separators=(",", ":")).encode()).hexdigest()
     return f"nn-{digest[:12]}"
 
 
 class NeuralPolicy:
+    """A multilayer perceptron that scores every candidate action.
+
+    The score is the network output alone: no hand-written bonuses, penalties or
+    rule overlays are added. Behaviour changes only by changing the weights.
+    """
+
     def __init__(self, artifact: dict[str, Any]):
         if artifact["feature_version"] != FEATURE_VERSION:
             raise ValueError("Model neuronového řízení používá jinou verzi vstupů.")
         payload = artifact["layers"]
-        passage_weights = artifact.get("passage_weights")
-        waiting_weights = artifact.get("waiting_weights")
-        charging_weights = artifact.get("charging_weights")
-        coordination_weights = artifact.get("coordination_weights")
-        self.feature_version = FEATURE_VERSION
-        if artifact["id"] != weight_id(
-            payload, passage_weights, waiting_weights, charging_weights, coordination_weights
-        ):
+        if artifact["id"] != weight_id(payload):
             raise ValueError("Váhy neuronového řízení neodpovídají identifikátoru modelu.")
+        self.feature_version = FEATURE_VERSION
         self.id = artifact["id"]
         self.artifact = artifact
         self.training = artifact["training"]
@@ -125,132 +89,34 @@ class NeuralPolicy:
             width = weights.shape[1]
         if len(self.layers) < 2 or width != 1:
             raise ValueError("Neplatná architektura neuronového řízení.")
-        self.passage_weights: NDArray[np.float64] | None = None
-        if passage_weights is not None:
-            weights = np.asarray(passage_weights, dtype=np.float64)
-            if weights.shape != (self.layers[-1][0].shape[0],) or not np.isfinite(weights).all():
-                raise ValueError("Neplatné váhy neuronové sítě pro úzké průjezdy.")
-            self.passage_weights = weights
-        self.waiting_weights: tuple[int, float] | None = None
-        if waiting_weights is not None:
-            threshold, penalty = waiting_weights
-            if (
-                type(threshold) is not int
-                or threshold < 1
-                or not np.isfinite(penalty)
-                or penalty <= 0
-            ):
-                raise ValueError("Neplatné váhy neuronové sítě pro dlouhé čekání v uličce.")
-            self.waiting_weights = threshold, penalty
-        self.charging_weights: ChargingWeights | None = None
-        if charging_weights is not None:
-            reserve, urgency, distance, retry, redirect_distance = charging_weights
-            if (
-                not np.isfinite([reserve, urgency, distance, redirect_distance]).all()
-                or min(reserve, urgency, distance, redirect_distance) < 0
-                or type(retry) is not int
-                or retry < 0
-            ):
-                raise ValueError("Neplatné váhy neuronové sítě pro výběr nabíječky.")
-            self.charging_weights = reserve, urgency, distance, retry, redirect_distance
-        self.coordination_weights: CoordinationWeights | None = None
-        if coordination_weights is not None:
-            profile = CoordinationWeights(*coordination_weights)
-            if profile.queue_trigger is not None:
-                queue = QueueTrigger(*profile.queue_trigger)
-                if (
-                    any(
-                        type(value) is not int
-                        for value in (queue.robots, queue.wait_ticks, queue.delivery_delay)
-                    )
-                    or queue.robots < 2
-                    or min(queue.wait_ticks, queue.delivery_delay) < 1
-                    or not 0 <= queue.fraction_complete <= 1
-                ):
-                    raise ValueError("Neplatná pravidla neuronové sítě pro rozpoznání fronty.")
-                profile = profile._replace(queue_trigger=queue)
-            integer_values = (
-                profile.stalled_ticks,
-                profile.duration,
-                profile.delivery_delay,
-                profile.cooldown,
-            )
-            numeric_values = (profile.movement, profile.progress, profile.revisit, profile.baseline)
-            if (
-                any(type(x) is not int or x < 0 for x in integer_values)
-                or not 0 < profile.stalled_ticks < NO_PROGRESS_TICK_LIMIT
-                or not profile.duration
-                or not np.isfinite(numeric_values).all()
-                or min(numeric_values) < 0
-                or not 0 <= profile.fraction_complete <= 1
-                or type(profile.prefer_waiting_robots) is not bool
-                or type(profile.release_pickups) is not bool
-            ):
-                raise ValueError("Neplatné váhy neuronové sítě pro koordinaci front.")
-            self.coordination_weights = profile
 
-    def scores(self, actions: Sequence[Action]) -> list[float]:
-        values = np.asarray([a.values for a in actions], dtype=np.float64)
+    @classmethod
+    def from_layers(
+        cls,
+        layers: Sequence[tuple[NDArray[np.float64], NDArray[np.float64]]],
+        training: dict[str, Any],
+    ) -> "NeuralPolicy":
+        payload = [{"weights": w.tolist(), "bias": b.tolist()} for w, b in layers]
+        return cls(
+            {
+                "id": weight_id(payload),
+                "feature_version": FEATURE_VERSION,
+                "layers": payload,
+                "training": training,
+            }
+        )
+
+    def raw_scores(self, values: NDArray[np.float64]) -> NDArray[np.float64]:
         for weights, bias in self.layers[:-1]:
             values = np.maximum(values @ weights + bias, 0)
         weights, bias = self.layers[-1]
-        if self.passage_weights is not None and actions[0].narrow_passage:
-            weights = weights + self.passage_weights[:, None]
-        scores: list[float] = (values @ weights + bias).ravel().tolist()
-        if self.waiting_weights is not None and not actions[0].narrow_passage:
-            threshold, penalty = self.waiting_weights
-            for index, action in enumerate(actions):
-                if action.wait_streak >= threshold:
-                    scores[index] -= penalty
-        if self.charging_weights is not None and actions[0].kind != "move":
-            for index, action in enumerate(actions):
-                if action.charging is not None:
-                    scores[index] += charging_score(action.charging, self.charging_weights)
-        profile = self.coordination_weights
-        if profile is None or not actions[0].coordinating:
-            return scores
-        origin = actions[0].target
-        age = min(1.0, actions[0].wait_streak / 24)
-        movement = profile.movement * (0.2 + 0.8 * age if profile.prefer_waiting_robots else 1.0)
-        return [
-            profile.baseline * score
-            + movement * (action.target != origin)
-            + profile.progress * action.distance_gain
-            - profile.revisit * action.recent_visits
-            for action, score in zip(actions, scores, strict=True)
-        ]
+        result: NDArray[np.float64] = (values @ weights + bias).ravel()
+        return result
 
-
-def charging_score(features: ChargingFeatures, weights: ChargingWeights) -> float:
-    reserve, urgency, distance, _, redirect_distance = weights
-    margin = features.battery - features.nearest_energy
-    # ReLU units for departure urgency and the cost of a longer available trip.
-    early = max(0.0, reserve - margin) / 20
-    exposure = max(0.0, min(1.0, (2 * reserve - margin) / max(reserve, 1.0)))
-    detour = (features.travel_energy - features.nearest_energy) / max(32 * features.move_energy, 1)
-    if features.redirecting:
-        return urgency * early - redirect_distance * detour + 0.5 * features.continuing
-    return urgency * early - distance * exposure * detour + 0.5 * features.continuing
-
-
-def narrow_passage_cells(warehouse: Warehouse) -> set[Point]:
-    try:
-        rows = json.loads(warehouse.metadata.get("passage_rows", "[]"))
-        generator = json.loads(warehouse.metadata.get("generator", "{}"))
-    except json.JSONDecodeError:
-        return set()
-    if not isinstance(rows, list) or not isinstance(generator, dict):
-        return set()
-    if generator.get("passage_width") != 1:
-        return set()
-    middle = warehouse.width // 2
-    return {
-        (x, y)
-        for row in rows
-        if isinstance(row, int) and 0 <= row < warehouse.height
-        for y in range(max(0, row - 1), min(warehouse.height, row + 2))
-        for x in range(middle - 2, middle + 2)
-    }
+    def scores(self, actions: Sequence[Action]) -> list[float]:
+        values = np.asarray([a.values for a in actions], dtype=np.float64)
+        scores: list[float] = self.raw_scores(values).tolist()
+        return scores
 
 
 @lru_cache(maxsize=1)
@@ -301,13 +167,11 @@ def dispatch_actions(
     stations: set[Point],
     goals: set[Point],
     occupied: set[Point],
-    *,
-    charging_grid: Grid | None = None,
-    current_charge: Point | None = None,
 ) -> list[Action]:
+    """Every feasible dispatch choice of one idle robot; the network ranks them."""
     actions = []
     eligible = []
-    for task in pending if current_charge is None else ():
+    for task in pending:
         if {task.pickup, task.dropoff} & (stations | goals) or task.pickup in occupied:
             continue
         if task.payload_weight > robot.capacity:
@@ -345,14 +209,9 @@ def dispatch_actions(
             )
         )
 
-    options: list[tuple[Point, int, int, Mode]] = []
+    options: list[tuple[Point, int, Mode]] = []
     for point in dict.fromkeys([*grid.chargers, robot.home]):
-        if (
-            point is None
-            or (point in goals and point != current_charge)
-            or point in stations
-            or point in occupied
-        ):
+        if point is None or point in goals or point in stations or point in occupied:
             continue
         distance = grid.distance(robot.position, point)
         if distance is None or distance * state.config.move_energy > robot.battery:
@@ -360,28 +219,12 @@ def dispatch_actions(
         is_charger = grid.kind(point) == CellType.CHARGER
         if is_charger and robot.battery < robot.battery_capacity:
             kind: Mode = "charge"
-        elif point == robot.home and distance and current_charge is None:
+        elif point == robot.home and distance:
             kind = "park"
         else:
             continue
-        routed = distance
-        if kind == "charge" and charging_grid is not None and point != robot.position:
-            reachable = charging_grid.distance(robot.position, point)
-            if reachable is None or reachable * state.config.move_energy > robot.battery + 1e-9:
-                continue
-            routed = reachable
-        options.append((point, distance, routed, kind))
-    if current_charge is not None:
-        planned = next((routed for point, _, routed, _ in options if point == current_charge), None)
-        if planned is not None:
-            options = [
-                option
-                for option in options
-                if option[0] == current_charge or option[2] + 2 <= planned
-            ]
-    nearest = min((routed for _, _, routed, kind in options if kind == "charge"), default=0)
-    energy = state.config.move_energy
-    for point, distance, routed, kind in options:
+        options.append((point, distance, kind))
+    for point, distance, kind in options:
         actions.append(
             Action(
                 kind,
@@ -408,16 +251,6 @@ def dispatch_actions(
                         float(distance == 0),
                     ),
                 ),
-                charging=ChargingFeatures(
-                    robot.battery,
-                    routed * energy,
-                    nearest * energy,
-                    energy,
-                    point == current_charge,
-                    current_charge is not None,
-                )
-                if kind == "charge"
-                else None,
             )
         )
     actions.append(
@@ -456,12 +289,13 @@ def motion_actions(
     robot: Robot,
     occupants: dict[Point, Robot],
     visits: deque[Point],
-    narrow_passage: bool = False,
-    wait_streak: int = 0,
-    stalled_ticks: int = 0,
-    coordinating: bool = False,
     charging: bool = False,
 ) -> list[Action]:
+    """The robot's legal next cells (and waiting); the network ranks them.
+
+    Only safety masks are applied here: walls, energy for a step and, on the way to a
+    charger with a critically low battery, keeping enough energy to arrive.
+    """
     if (
         robot.mode == "OFFLINE"
         or robot.goal is None
@@ -554,12 +388,6 @@ def motion_actions(
                 "move",
                 point,
                 action_features("move", robot, state, values),
-                distance_gain=distance_gain,
-                recent_visits=recent_visits,
-                narrow_passage=narrow_passage,
-                wait_streak=wait_streak if point == origin else 0,
-                stalled_ticks=stalled_ticks,
-                coordinating=coordinating,
             )
         )
     return actions
@@ -598,3 +426,69 @@ def resolve_moves(
             candidates[rid].pop(0)
             chosen[rid] = candidates[rid][0][1]
         rejected += len(losers)
+
+
+def joint_moves(
+    origins: dict[str, Point],
+    ranked: dict[str, list[tuple[float, Point]]],
+) -> dict[str, Point] | None:
+    """Choose the collision-free combination of moves with the highest summed network score.
+
+    Each robot ranks its own options; the assignment (Hungarian) then lets one robot
+    step aside when that serves the fleet better than both waiting.
+    """
+    if not ranked:
+        return origins.copy()
+    robots = list(ranked)
+    stationary = origins.keys() - ranked.keys()
+    occupied = {origins[robot] for robot in stationary}
+    cells = sorted({cell for choices in ranked.values() for _, cell in choices} - occupied)
+    columns = {cell: index for index, cell in enumerate(cells)}
+    owner = {cell: robot for robot, cell in origins.items()}
+    row_index = {robot: index for index, robot in enumerate(robots)}
+    costs = [[float(INFEASIBLE)] * len(cells) for _ in robots]
+    for row, robot in enumerate(robots):
+        best = ranked[robot][0][0]
+        for score, cell in ranked[robot]:
+            if cell in columns:
+                costs[row][columns[cell]] = best - score
+
+    def solve(forbidden: frozenset[tuple[int, int]]) -> tuple[float, dict[str, Point]]:
+        matrix = [row.copy() for row in costs]
+        for row, col in forbidden:
+            matrix[row][col] = float(INFEASIBLE)
+        pairs = hungarian(matrix)
+        total = sum(matrix[row][col] for row, col in pairs)
+        return total, {robots[row]: cells[col] for row, col in pairs}
+
+    # Each swap requires at least one of its two assignments to change.
+    order = count()
+    initial: frozenset[tuple[int, int]] = frozenset()
+    cost, moves = solve(initial)
+    pending = [(cost, next(order), initial, moves)]
+    visited = {initial}
+    for _ in range(30):
+        if not pending:
+            break
+        total, _, forbidden, moves = heappop(pending)
+        if total >= INFEASIBLE:
+            break
+        swap = next(
+            (
+                (robot, other)
+                for robot in robots
+                if (other := owner.get(moves[robot])) is not None
+                and other != robot
+                and moves.get(other) == origins[robot]
+            ),
+            None,
+        )
+        if swap is None:
+            return {**origins, **moves}
+        for robot in swap:
+            blocked = forbidden | {(row_index[robot], columns[moves[robot]])}
+            if blocked not in visited:
+                visited.add(blocked)
+                cost, alternate = solve(blocked)
+                heappush(pending, (cost, next(order), blocked, alternate))
+    return None

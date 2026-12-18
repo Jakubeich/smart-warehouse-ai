@@ -10,41 +10,60 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.demos import demo
 from app.core.generator import GeneratorRequest, generate
-from app.domain.grid import Grid
-from app.domain.models import Point, Scenario
+from app.domain.models import Point
 from app.main import create_app
-from app.neural.coordination import simultaneous_moves
-from app.neural.online import UPDATE_TICKS, Experience, OnlineLearning, live_replay
+from app.neural.online import (
+    GAMMA,
+    GOAL_BONUS,
+    HORIZON,
+    LEARNING_RATE,
+    MAX_RESTORES,
+    MIN_RATE,
+    RELIABILITY_WINDOW,
+    ROLLBACK_FAILURES,
+    STEP_COST,
+    TRUST_STREAK,
+    UPDATE_TICKS,
+    Baseline,
+    Experience,
+    ExperienceBuffer,
+    OnlineLearning,
+    discounted,
+    judge_run,
+    layout_rate,
+    layout_record,
+    new_layout_record,
+    policy_gradient,
+)
 from app.neural.policy import (
     FEATURE_COUNT,
     Action,
-    ChargingFeatures,
     NeuralPolicy,
-    charging_score,
-    dispatch_actions,
+    joint_moves,
     load_policy,
     motion_actions,
     resolve_moves,
-    weight_id,
-)
-from app.neural.shared import (
-    MapResult,
-    generated_batch,
-    live_memories,
-    protects,
-    save_round,
-    simulate,
-)
-from app.neural.training import (
-    AttemptScore,
-    aisle_candidate_from,
-    charging_candidate_from,
 )
 from app.persistence.database import Base, Repository
 from app.simulation.engine import TRAINING_STALL_MESSAGE, TRAINING_STALL_TICKS, Engine
+from app.simulation.service import PROGRESS_POINTS, RunProgress
+
+TERMINAL = {"COMPLETED", "FAILED", "STOPPED"}
 
 
-def test_neural_simulation_controls_dispatch_charging_and_movement(
+def run(engine: Engine) -> Engine:
+    while engine.state.status not in TERMINAL:
+        engine.step()
+    return engine
+
+
+def softmax(policy: NeuralPolicy, candidates: Sequence[tuple[float, ...]]) -> np.ndarray:
+    scores = policy.raw_scores(np.asarray(candidates))
+    exp = np.exp(scores - scores.max())
+    return exp / exp.sum()
+
+
+def test_live_runs_update_the_network_and_survive_a_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def forbidden(*args: object, **kwargs: object) -> None:
@@ -68,57 +87,64 @@ def test_neural_simulation_controls_dispatch_charging_and_movement(
     )
     scenario.robots[0].battery = 12
     with TestClient(create_app(repo)) as client:
-        info = client.get("/api/neural")
-        assert info.status_code == 200
+        info = client.get("/api/neural").json()
+        assert info["updates"] == 0 and info["history"] == []
         created = client.post(
             "/api/simulations",
             json={
                 "scenario": scenario.model_dump(mode="json"),
-                "config": {
-                    "control": "classical",
-                    "planner": "cbs",
-                    "scheduler": "learned",
-                    "neural_model_id": "arbitrary-old-model",
-                },
+                "config": {"control": "classical", "planner": "cbs", "scheduler": "learned"},
             },
         )
         assert created.status_code == 201, created.text
         initial = created.json()
         model = initial["config"]["neural_model_id"]
         assert initial["config"]["control"] == "neural"
-        assert model == info.json()["id"]
-        assert initial["neural_updates"] == 0
+        assert model == info["id"] == info["initial_model_id"]
         endpoint = "/api/simulations/" + initial["id"]
-        step = client.post(endpoint + "/step")
-        assert step.status_code == 200, step.text
-        first = step.json()
+        first = client.post(endpoint + "/step").json()
         assert {d["action"] for d in first["neural_decisions"]} >= {"task", "charge", "move"}
         for _ in range(UPDATE_TICKS - 1):
             current = client.post(endpoint + "/step").json()
         assert current["tick"] == UPDATE_TICKS
-        # Live experience is stored, but weights change only through verified training.
-        assert current["neural_updates"] == 0
+        # The run itself changed the weights, and the next tick already uses them.
+        assert current["neural_updates"] == 1
         assert current["neural_learned_samples"] > 0
-        assert current["neural_last_model_id"] == model
-        assert current["config"]["neural_model_id"] == model
-        subsequent = client.post(endpoint + "/step").json()
-        assert subsequent["neural_last_model_id"] == model
-        assert subsequent["neural_decisions"]
-        for _ in range(380):
+        assert current["config"]["neural_model_id"] != model
+        following = client.post(endpoint + "/step").json()
+        assert following["neural_last_model_id"] == current["config"]["neural_model_id"]
+        for _ in range(500):
             current = client.post(endpoint + "/step").json()
-            if current["status"] in {"COMPLETED", "FAILED"}:
+            if current["status"] in TERMINAL:
                 break
         assert current["status"] == "COMPLETED", current["error"]
         assert current["metrics"]["completed_tasks"] == 8
-        assert current["metrics"]["replans"] == current["metrics"]["executed_collisions"] == 0
+        assert current["metrics"]["executed_collisions"] == 0
 
         end = client.get("/api/neural").json()
-        assert end["updates"] == 0 and end["id"] == model
-        assert end["learned_samples"] >= current["neural_learned_samples"] > 0
+        assert end["updates"] >= 2 and end["id"] == current["config"]["neural_model_id"]
+        [result] = end["history"]
+        assert result["status"] == "COMPLETED" and result["delivered"] == 8
+        assert result["ticks"] == current["tick"] and result["model_id"] == end["id"]
+        learning = client.get(endpoint + "/learning").raise_for_status().json()
+        assert learning["runs"] == end["history"] and learning["runs"][0]["run"] == 1
+        assert [u["update"] for u in learning["weight_updates"]] == list(
+            range(1, end["updates"] + 1)
+        )
+        assert learning["weight_updates"][0]["tick"] == UPDATE_TICKS
+        assert learning["layout_learning"]["updates"] == end["updates"]
+        assert learning["layout_learning"]["trusted"] == 0
+        assert learning["layout_learning"]["reliability"] == 1.0
+        live = learning["current"]
+        assert live["run"] == 1 and live["status"] == "COMPLETED"
+        last = live["points"][-1]
+        assert last["tick"] == current["tick"] and last["completed"] == 8
+        assert 0 < last["followed"] <= last["decisions"] == result["network_decisions"]
         reset = client.post(endpoint + "/reset").json()
-        assert reset["tick"] == 0 and reset["neural_decisions"] == []
-        assert reset["config"]["neural_model_id"] == end["id"]
-        assert reset["neural_updates"] == end["updates"]
+        assert reset["tick"] == 0 and reset["config"]["neural_model_id"] == end["id"]
+        again = client.get(endpoint + "/learning").raise_for_status().json()
+        assert again["current"] == {"run": 2, "attempt": None, "status": "READY", "points": []}
+        assert again["references"] == [{**live, "roles": ["first", "best", "previous"]}]
         client.delete(endpoint).raise_for_status()
     with TestClient(create_app(repo)) as restarted:
         assert restarted.get("/api/neural").json() == end
@@ -126,36 +152,298 @@ def test_neural_simulation_controls_dispatch_charging_and_movement(
             "/api/simulations", json={"scenario": scenario.model_dump(mode="json")}
         ).json()
         assert new["config"]["neural_model_id"] == end["id"]
-        assert new["neural_learned_samples"] == end["learned_samples"]
+        forgotten = restarted.post("/api/neural/reset").raise_for_status().json()
+        assert forgotten["id"] == model and forgotten["updates"] == 0
+        assert forgotten["history"] == []
+        reopened = restarted.get(f"/api/simulations/{new['id']}").json()
+        assert reopened["config"]["neural_model_id"] == model
 
 
-def test_live_experience_is_stored_without_changing_weights(
+def test_failed_checkpoint_keeps_the_weights_until_it_is_saved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = Repository(f"sqlite:///{tmp_path}/retry.db")
     Base.metadata.create_all(repo.engine)
     learner = OnlineLearning(repo)
     base = learner.current()
-    samples = [Experience((1.0,) + (0.0,) * (FEATURE_COUNT - 1), -1.0)]
+    wait = (0.0,) * FEATURE_COUNT
+    step = (1.0,) + (0.0,) * (FEATURE_COUNT - 1)
+    samples = [Experience((wait, step), 1, -1.0, "conflict")]
 
     def failed_save(*args: object, **kwargs: object) -> None:
         raise SQLAlchemyError("temporarily unavailable")
 
     with monkeypatch.context() as control:
         control.setattr(repo, "save", failed_save)
-        assert learner.learn(samples, "layout-a") is None
-        assert learner.summary()["learned_samples"] == 0
-    served = learner.learn(samples, "layout-a")
-    assert served is base
-    assert all(
-        np.array_equal(before[0], after[0])
-        for before, after in zip(base.layers, learner.current().layers, strict=True)
-    )
-    summary = learner.summary()
-    assert summary["updates"] == 0
-    assert summary["learned_samples"] == 1 and summary["replay_layouts"] == 1
-    assert [x.reward for x in live_replay(repo)["layout-a"]] == [-1.0]
+        assert learner.learn(samples) is None
+        assert learner.current() is base and learner.summary()["updates"] == 0
+    learned = learner.learn(samples)
+    assert learned is not None and learned.id != base.id
+    assert learner.summary()["updates"] == 1 and learner.summary()["learned_samples"] == 1
+    restored = OnlineLearning(repo)
+    restored.restore()
+    assert restored.current().id == learned.id
     repo.engine.dispose()
+
+
+def test_policy_scores_are_the_network_output_alone() -> None:
+    policy = load_policy()
+    values = [tuple(np.linspace(-1, 1, FEATURE_COUNT) * i) for i in range(3)]
+    actions = [Action("move", (i, 0), row) for i, row in enumerate(values)]
+    hidden = np.asarray(values)
+    for weights, bias in policy.layers[:-1]:
+        hidden = np.maximum(hidden @ weights + bias, 0)
+    weights, bias = policy.layers[-1]
+    assert policy.scores(actions) == pytest.approx((hidden @ weights + bias).ravel().tolist())
+    assert set(policy.artifact) == {"id", "feature_version", "layers", "training"}
+
+
+def test_policy_gradient_reinforces_good_and_discourages_colliding_choices() -> None:
+    policy = load_policy()
+    rng = np.random.default_rng(4)
+    candidates = tuple(tuple(rng.uniform(0, 1, FEATURE_COUNT)) for _ in range(3))
+    before = softmax(policy, candidates)
+    favoured = int(np.argmin(before))
+    # One good outcome among ordinary ones gives the rare choice a positive advantage.
+    samples = [Experience(candidates, favoured, 5.0, "move")] + [
+        Experience(candidates, int(np.argmax(before)), 0.0, "move") for _ in range(3)
+    ]
+    learned, stats = policy_gradient(policy, policy, samples, {}, rate=0.05)
+    assert stats.samples == 4 and learned.id != policy.id
+    assert softmax(learned, candidates)[favoured] > before[favoured]
+
+    top = int(np.argmax(before))
+    discouraged, _ = policy_gradient(
+        policy, policy, [Experience(candidates, top, -1.0, "conflict")], {}, rate=0.05
+    )
+    assert softmax(discouraged, candidates)[top] < before[top]
+
+
+def test_trust_region_limits_how_far_one_update_moves_the_policy() -> None:
+    policy = load_policy()
+    rng = np.random.default_rng(7)
+    samples = [
+        Experience(
+            tuple(tuple(rng.uniform(0, 1, FEATURE_COUNT)) for _ in range(4)), 0, -3.0, "conflict"
+        )
+        for _ in range(16)
+    ]
+    free, unlimited = policy_gradient(policy, policy, samples, {}, rate=0.5, max_kl=None)
+    limited, stats = policy_gradient(policy, policy, samples, {}, rate=0.5, max_kl=1e-4)
+    assert unlimited.step == 1.0 and unlimited.kl > 1e-4
+    assert stats.step < 1.0 and stats.kl <= 1e-4
+    # The limited step goes in the same direction, only shorter.
+    for (w0, _), (w1, _), (w2, _) in zip(policy.layers, free.layers, limited.layers, strict=True):
+        assert np.allclose(w2 - w0, (w1 - w0) * stats.step)
+
+
+def scaled_policy(gap: float) -> NeuralPolicy:
+    """A network whose score is ``gap`` times the first feature."""
+    first = np.zeros((FEATURE_COUNT, 2))
+    first[0, 0] = 1.0
+    output = np.asarray([[gap], [0.0]])
+    return NeuralPolicy.from_layers([(first, np.zeros(2)), (output, np.zeros(1))], {})
+
+
+def test_explored_choices_the_network_rules_out_do_not_saturate_it() -> None:
+    likely, unlikely = (1.0,) + (0.0,) * (FEATURE_COUNT - 1), (0.0,) * FEATURE_COUNT
+    # The fleet explored the candidate the network gives almost no chance, and it went
+    # badly. Without importance weighting that would push its score down as hard as for
+    # a likely candidate, again and again: the gap grows and the softmax saturates.
+    samples = [Experience((likely, unlikely), 1, -1.0, "conflict")] * 8
+    for gap, moved in ((300.0, False), (3.0, True)):
+        policy = scaled_policy(gap)
+        updated, stats = policy_gradient(policy, policy, samples, {}, rate=0.5, max_kl=None)
+        change = sum(
+            float(np.abs(w1 - w0).sum()) for (w0, _), (w1, _) in zip(policy.layers, updated.layers)
+        )
+        assert (change > 1e-3) is moved
+        assert stats.saturated == (0.0 if moved else 1.0)
+    # An explored candidate that turned out better is learned from in full, however
+    # unlikely the network found it.
+    policy = scaled_policy(300.0)
+    better = [Experience((likely, unlikely), 1, 1.0, "conflict")] * 8
+    updated, _ = policy_gradient(policy, policy, better, {}, rate=0.5, max_kl=None)
+    assert updated.layers[-1][0][0, 0] < policy.layers[-1][0][0, 0] - 1e-3
+
+
+def test_learning_rate_settles_per_layout() -> None:
+    assert layout_rate(0) == LEARNING_RATE
+    assert LEARNING_RATE > layout_rate(500) > layout_rate(5000) >= MIN_RATE
+    assert layout_rate(10**7) == MIN_RATE
+
+
+def judge(record: dict[str, object], outcomes: str) -> list[object]:
+    """Feed runs ("C" completed, "F" failed) to judge_run; collect what each one decided."""
+    decisions: list[object] = []
+    for index, outcome in enumerate(outcomes):
+        target, rejected = judge_run(
+            record,
+            completed=outcome == "C",
+            ticks=100 + index,
+            candidate={"model": None, "model_id": f"w{index}", "updates": index},
+        )
+        decision = "seed" if target and target.get("seed") else target and target["model_id"]
+        decisions.append((decision, rejected) if rejected else decision)
+    return decisions
+
+
+def test_only_weights_that_completed_several_runs_in_a_row_are_trusted() -> None:
+    record = new_layout_record()
+    judge(record, "CC" + "F" * ROLLBACK_FAILURES)
+    # Two lucky completions are not enough: nothing to return to, learning goes on.
+    assert record["checkpoints"] == [] and record["rollbacks"] == 0
+    judge(record, "C" * (TRUST_STREAK + 1))
+    [trusted] = record["checkpoints"]
+    # The weights after the latest run of the streak; ticks are the streak's mean.
+    assert trusted["streak"] == TRUST_STREAK + 1 and trusted["model_id"] == f"w{TRUST_STREAK}"
+    assert trusted["ticks"] == round(sum(range(100, 101 + TRUST_STREAK)) / (TRUST_STREAK + 1))
+
+
+def test_restored_weights_that_fail_again_are_discarded_then_learning_starts_over() -> None:
+    record = new_layout_record()
+    decisions = judge(record, "CCCC" + "F" * ROLLBACK_FAILURES)
+    assert decisions[-1] == "w3" and record["restored"] == "w3" and record["rollbacks"] == 1
+    # The restored weights fail again before completing a run: discard them. Nothing
+    # trusted is left, so the layout starts over from the pretrained weights.
+    decisions = judge(record, "F" * ROLLBACK_FAILURES)
+    assert decisions[-1] == ("seed", ["w3"])
+    assert record["checkpoints"] == [] and record["restarts"] == 1
+    assert record["completed_before"] is False and record["recent"] == []
+
+
+def test_weights_restored_too_often_are_discarded_for_the_next_trusted_ones() -> None:
+    record = new_layout_record()
+    judge(record, "CCCCC" + "F" + "CCC")  # two streaks: w4 (5 runs), w8 (3 runs)
+    assert [c["model_id"] for c in record["checkpoints"]] == ["w4", "w8"]
+    for _ in range(MAX_RESTORES):
+        # Each restore completes once, so it is not rejected for failing straight away.
+        assert judge(record, "F" * ROLLBACK_FAILURES)[-1] == "w4"
+        judge(record, "C")
+    assert judge(record, "F" * ROLLBACK_FAILURES)[-1] == ("w8", ["w4"])
+
+
+def test_an_unreliable_layout_without_trusted_weights_starts_over() -> None:
+    record = new_layout_record()
+    # Never completed: no restart however long it fails.
+    assert "seed" not in judge(record, "F" * 2 * RELIABILITY_WINDOW)
+    record = new_layout_record()
+    # Completed, but in fewer than a third of the last runs and never three in a row.
+    decisions = judge(record, "CFF" * 4 + "FFF")
+    assert decisions[:-1] == [None] * (RELIABILITY_WINDOW - 1)
+    assert decisions[-1] == "seed" and record["restarts"] == 1
+    healthy = new_layout_record()
+    assert set(judge(healthy, "FFFFFF" + "CCCF" * 10)) == {None}
+
+
+def test_an_older_single_run_best_is_not_trusted() -> None:
+    record = layout_record({"updates": 7, "failures": 2, "rollbacks": 3, "best": {"ticks": 1}})
+    assert record["updates"] == 7 and record["rollbacks"] == 3
+    assert "best" not in record and record["checkpoints"] == []
+
+
+def test_learner_returns_to_trusted_weights_and_saves_the_records(tmp_path: Path) -> None:
+    repo = Repository(f"sqlite:///{tmp_path}/rollback.db")
+    Base.metadata.create_all(repo.engine)
+    learner = OnlineLearning(repo)
+    wait = (0.0,) * FEATURE_COUNT
+    step = (1.0,) + (0.0,) * (FEATURE_COUNT - 1)
+    samples = [Experience((wait, step), 1, -1.0, "conflict")]
+
+    def run(status: str) -> None:
+        learner.learn(samples, "a")
+        result = {"layout": "a", "status": status, "ticks": 120, "delivered": 1}
+        assert learner.record_run(result)
+
+    for _ in range(TRUST_STREAK):
+        run("COMPLETED")
+    trusted = learner.current().id
+    for _ in range(ROLLBACK_FAILURES):
+        run("FAILED")
+        assert learner.current().id != trusted or learner.layout_view("a")["rollbacks"]
+    view = learner.layout_view("a")
+    assert learner.current().id == trusted and view["rollbacks"] == 1
+    assert learner.history[-1]["rolled_back_to"] == trusted
+    assert view["best"]["model_id"] == trusted and view["trusted"] == 1
+    assert view["updates"] == TRUST_STREAK + ROLLBACK_FAILURES
+    assert view["learning_rate"] == layout_rate(view["updates"])
+    assert view["reliability"] is None and view["recent_runs"] == 0
+    for _ in range(ROLLBACK_FAILURES):
+        run("FAILED")
+    assert learner.current().id == learner.seed.id
+    assert learner.history[-1]["restarted"] is True
+    assert learner.history[-1]["rejected"] == [trusted]
+    assert learner.summary()["restarts"] == 1
+    restored = OnlineLearning(repo)
+    restored.restore()
+    assert restored.current().id == learner.seed.id
+    assert restored.layout_view("a") == learner.layout_view("a")
+    restored.reset()
+    assert restored.layout_view("a")["updates"] == 0
+    repo.engine.dispose()
+
+
+def test_baseline_turns_returns_into_bounded_advantages() -> None:
+    baseline = Baseline()
+    advantages = baseline.advantages(np.asarray([0.0, 1.0, 2.0]))
+    assert advantages[0] < 0 < advantages[2] and abs(advantages[1]) < 1e-9
+    assert baseline.count == 3
+    assert np.all(np.abs(baseline.advantages(np.asarray([1e6]))) <= 3.0)
+
+
+def test_motion_returns_reward_shorter_routes_and_arrival() -> None:
+    assert discounted([1.0, 1.0]) == pytest.approx(1 + GAMMA)
+    buffer = ExperienceBuffer()
+    row = ((0.0,) * FEATURE_COUNT,)
+    for _ in range(HORIZON + 1):
+        buffer.motion("a", row, 0, 1 - STEP_COST, arrived=False)
+    complete = buffer.drain()
+    # Each decision gets its return once HORIZON rewards are known.
+    assert len(complete) == 2
+    assert complete[0].reward == pytest.approx(discounted([1 - STEP_COST] * HORIZON))
+    buffer.motion("a", row, 0, 1 - STEP_COST + GOAL_BONUS, arrived=True)
+    flushed = buffer.drain()
+    assert len(flushed) == HORIZON and not buffer.traces
+    assert flushed[-1].reward == pytest.approx(1 - STEP_COST + GOAL_BONUS)
+    # A wait ranks below a step toward the goal.
+    waiting = ExperienceBuffer()
+    waiting.motion("b", row, 0, -STEP_COST, arrived=False)
+    assert waiting.drain(final=True)[0].reward < flushed[-1].reward
+
+
+def test_engine_records_rewards_for_executed_steps_and_rejected_proposals() -> None:
+    scene = demo("small", robot_count=2, task_count=2)
+    scene.config.control = "neural"
+    experience = ExperienceBuffer()
+    engine = Engine(scene, "rewards", policy=load_policy(), experience=experience)
+    for _ in range(30):
+        engine.step()
+    samples = experience.drain(final=True)
+    moves = [s for s in samples if s.kind == "move"]
+    assert moves and all(0 <= s.chosen < len(s.candidates) for s in samples)
+    assert max(s.reward for s in moves) > 0
+    assert engine.state.metrics.executed_collisions == 0
+
+
+def test_exploration_is_reproducible_for_a_seed() -> None:
+    def explored(seed: int) -> list[tuple[str, Point]]:
+        scene = demo("small", robot_count=3, task_count=4)
+        scene.config.control = "neural"
+        engine = Engine(
+            scene,
+            "explore",
+            policy=load_policy(),
+            experience=ExperienceBuffer(),
+            exploration=0.5,
+            exploration_seed=seed,
+        )
+        for _ in range(40):
+            engine.step()
+        return [(r.id, r.position) for r in engine.state.robots]
+
+    assert explored(7) == explored(7)
+    greedy = Engine(demo("small", robot_count=3, task_count=4), "greedy", policy=load_policy())
+    assert greedy.exploration == 0.0
 
 
 @pytest.mark.parametrize("should_complete", [True, False])
@@ -193,15 +481,16 @@ def test_repeated_training_restarts_and_stops(
             if current["training_loop"]["finished_attempts"] == 1:
                 break
             time.sleep(0.01)
-        assert current["training_loop"]["last_result"]["status"] == (
-            "COMPLETED" if should_complete else "FAILED"
-        )
-        model_id = current["config"]["neural_model_id"]
         outcome = current["training_loop"]["last_result"]
-        assert outcome["checkpoint"] == ("saved" if should_complete else "kept")
-        assert model_id == initial["config"]["neural_model_id"]
-        assert outcome["model_updates"] == 0
-        assert repo.list("neural_scenario_best") == []
+        assert outcome["status"] == ("COMPLETED" if should_complete else "FAILED")
+        model_id = current["config"]["neural_model_id"]
+        if should_complete:
+            # The finished attempt taught the network; the next attempt starts from it.
+            assert outcome["checkpoint"] == "saved" and outcome["model_updates"] >= 1
+            assert model_id != initial["config"]["neural_model_id"]
+        else:
+            assert outcome["checkpoint"] == "kept" and outcome["model_updates"] == 0
+            assert model_id == initial["config"]["neural_model_id"]
 
         for _ in range(300):
             restarted = client.get(endpoint).raise_for_status().json()
@@ -211,9 +500,7 @@ def test_repeated_training_restarts_and_stops(
         assert restarted["training_loop"]["attempt"] == 2
         assert restarted["sequence"] > current["sequence"]
         assert restarted["speed"] == 512 and restarted["id"] == initial["id"]
-        candidate_id = restarted["config"]["neural_model_id"]
-        if not should_complete:
-            assert candidate_id == model_id
+        assert restarted["config"]["neural_model_id"] == model_id
 
         stopped = client.post(endpoint + "/training-stop").raise_for_status().json()
         assert stopped["training_loop"]["active"] is False
@@ -222,27 +509,52 @@ def test_repeated_training_restarts_and_stops(
         assert latest["training_loop"]["attempt"] == stopped["training_loop"]["attempt"]
         assert latest["tick"] == stopped["tick"]
         assert repo.get("run", initial["id"]) == archived
+        history = client.get("/api/neural").raise_for_status().json()["history"]
+        assert [entry["training_attempt"] for entry in history][:2] == [None, 1]
 
     with TestClient(create_app(repo)) as client:
         restored = client.get("/api/neural").raise_for_status().json()
-        normal = client.post(
-            "/api/simulations", json={"scenario": scenario.model_dump(mode="json")}
-        ).raise_for_status().json()
+        normal = (
+            client.post("/api/simulations", json={"scenario": scenario.model_dump(mode="json")})
+            .raise_for_status()
+            .json()
+        )
         assert normal["config"]["neural_model_id"] == restored["id"]
 
 
-def test_shared_training_respects_default_and_explicit_step_limits() -> None:
+def test_runs_respect_default_and_explicit_step_limits() -> None:
     scene = demo("small", robot_count=1, task_count=23)
+    scene.config.control = "neural"
     scene.robots[0].battery_capacity = scene.robots[0].battery = 500
     for task in scene.tasks:
         task.load_duration = task.unload_duration = 100
-    limited = simulate(load_policy().artifact, scene).result
-    assert not limited.finished and limited.ticks == 4000
-    assert 0 < limited.delivered < 23
+    limited = run(Engine(scene.model_copy(deep=True), "limit", policy=load_policy())).state
+    assert limited.status == "FAILED" and limited.tick == 4000
+    assert 0 < limited.metrics.completed_tasks < 23
 
     scene.config.max_ticks = 5638
-    result = simulate(load_policy().artifact, scene).result
-    assert result.finished and result.delivered == 23 and result.ticks == 5638
+    result = run(Engine(scene, "explicit", policy=load_policy())).state
+    assert result.status == "COMPLETED" and result.metrics.completed_tasks == 23
+    assert result.tick <= 5638
+
+
+@pytest.mark.parametrize("depleted", [1, 2])
+def test_fleet_stops_for_a_depleted_majority(depleted: int) -> None:
+    scene = demo("small", robot_count=3, task_count=1)
+    scene.config.control = "neural"
+    scene.config.wait_energy = 0.1
+    for x, robot in enumerate(scene.robots[:depleted], 1):
+        robot.position = (x, 1)
+        robot.battery = 0
+    engine = Engine(scene, "fleet-energy")
+    if depleted == 1:
+        state = run(engine).state
+        assert state.status == "COMPLETED" and state.metrics.completed_tasks == 1
+    else:
+        state = engine.step()
+        assert (
+            state.status == "FAILED" and state.error == "Most available robots are out of energy."
+        )
 
 
 @pytest.mark.parametrize(
@@ -268,7 +580,7 @@ def test_training_restarts_when_most_robots_cannot_progress(
         if x <= depleted:
             robot.battery = 0
 
-    def simulate_queue(engine: Engine) -> tuple[dict[str, Point], list[Experience]]:
+    def simulate_queue(engine: Engine) -> tuple[dict[str, Point], list[object]]:
         robots = engine.state.robots
         for waiting in robots[3 - queued : 3]:
             waiting.goal = (waiting.position[0], 2)
@@ -284,9 +596,11 @@ def test_training_restarts_when_most_robots_cannot_progress(
     repo = Repository(f"sqlite:///{tmp_path}/blocked.db")
     Base.metadata.create_all(repo.engine)
     with TestClient(create_app(repo)) as client:
-        state = client.post(
-            "/api/simulations", json={"scenario": scene.model_dump(mode="json")}
-        ).raise_for_status().json()
+        state = (
+            client.post("/api/simulations", json={"scenario": scene.model_dump(mode="json")})
+            .raise_for_status()
+            .json()
+        )
         endpoint = f"/api/simulations/{state['id']}"
         client.post(endpoint + "/speed", json={"speed": 512}).raise_for_status()
         client.post(endpoint + "/training-start").raise_for_status()
@@ -301,23 +615,6 @@ def test_training_restarts_when_most_robots_cannot_progress(
         assert (last["ticks"], last["error"]) == expected
 
 
-@pytest.mark.parametrize("depleted", [1, 2])
-def test_fleet_stops_for_a_depleted_majority(depleted: int) -> None:
-    scene = demo("small", robot_count=3, task_count=1)
-    scene.config.control = "neural"
-    scene.config.wait_energy = 0.1
-    for x, robot in enumerate(scene.robots[:depleted], 1):
-        robot.position = (x, 1)
-        robot.battery = 0
-    engine = Engine(scene, "fleet-energy")
-    if depleted == 1:
-        result = simulate(load_policy().artifact, scene).result
-        assert result.finished and result.delivered == 1
-    else:
-        state = engine.step()
-        assert state.status == "FAILED" and state.error == "Most available robots are out of energy."
-
-
 def test_simulation_stops_when_fleet_motion_repeats_without_a_delivery() -> None:
     class CirclingPolicy:
         id = "circling"
@@ -325,7 +622,9 @@ def test_simulation_stops_when_fleet_motion_repeats_without_a_delivery() -> None
         def scores(self, actions: Sequence[Action]) -> list[float]:
             neighbor = (3, 1) if actions[0].target == (2, 1) else (2, 1)
             return [
-                float(action.kind == "task" or (action.kind == "move" and action.target == neighbor))
+                float(
+                    action.kind == "task" or (action.kind == "move" and action.target == neighbor)
+                )
                 for action in actions
             ]
 
@@ -339,37 +638,9 @@ def test_simulation_stops_when_fleet_motion_repeats_without_a_delivery() -> None
         if engine.state.status == "FAILED":
             break
     assert engine.state.status == "FAILED" and engine.stalled_ticks == 0
-    assert engine.state.error == "The fleet is repeating the same state without completing a delivery."
-
-
-def test_training_requires_throughput_without_passage_regression() -> None:
-    best = AttemptScore(
-        completed=8,
-        ticks=3,
-        finished=False,
-        stalled=True,
-        passage_wait=[0, 2, 3, 5],
-        longest_wait=[0, 1, 2, 2],
+    assert (
+        engine.state.error == "The fleet is repeating the same state without completing a delivery."
     )
-    assert best.model_copy(update={"completed": 9}).improves(best)
-    assert best.model_copy(update={"stalled": False}).improves(best)
-    assert not best.model_copy(update={"completed": 9, "passage_wait": [0, 3, 4, 6]}).improves(best)
-    assert not best.model_copy(update={"completed": 9, "longest_wait": [0, 1, 2, 3]}).improves(best)
-    assert not best.model_copy(update={"completed": 7, "stalled": False}).improves(best)
-    assert not best.model_copy(update={"ticks": 2}).improves(best)
-
-
-def test_finished_attempts_compare_waiting_over_the_delivered_workload() -> None:
-    incumbent = AttemptScore(
-        completed=2, ticks=4, finished=True, stalled=False,
-        passage_wait=[0, 0, 1, 2, 6], longest_wait=[0, 0, 1, 2, 3],
-        aisle_longest_wait=[0, 0, 2, 3, 4], depleted_robots=0,
-    )
-    faster = incumbent.model_copy(update={
-        "ticks": 3, "passage_wait": [0, 1, 3, 5], "longest_wait": [0, 1, 2, 3],
-    })
-    assert faster.improves(incumbent)
-    assert not faster.model_copy(update={"depleted_robots": 1}).improves(incumbent)
 
 
 def test_full_size_neural_fleet_accepts_work_on_generated_warehouse() -> None:
@@ -396,106 +667,6 @@ def test_full_size_neural_fleet_accepts_work_on_generated_warehouse() -> None:
     assert state.metrics.executed_collisions == 0
 
 
-def test_shared_training_uses_separate_layouts_and_protects_each_map() -> None:
-    seen: set[str] = set()
-    first = generated_batch(900100, seen)
-    earlier = set(seen)
-    second = generated_batch(900700, seen, vary=True, large=True)
-    assert len(first) == len(second) == len(earlier)
-    assert len(seen - earlier) == len(first)
-    assert any(robot.battery < robot.battery_capacity for scene in second for robot in scene.robots)
-    assert second[-1].warehouse.width >= 58 and len(second[-1].tasks) >= 176
-    assert len(second[-1].robots) == 32
-    old = MapResult(
-        seed=900100, layout="A", tasks=8, delivered=8, finished=True, ticks=16,
-        collisions=0, depleted=0, passage_wait=3, longest_passage_wait=2,
-    )
-    assert protects([old.model_copy(update={"ticks": 15})], [old])
-    for regression in ({"delivered": 7}, {"depleted": 1}, {"collisions": 1},
-                       {"layout": "B"}, {"longest_passage_wait": 31}):
-        assert not protects([old.model_copy(update=regression)], [old])
-
-
-def test_live_runs_feed_verified_training_and_adopt_verified_models(tmp_path: Path) -> None:
-    repository = Repository(f"sqlite:///{tmp_path}/shared.db")
-    Base.metadata.create_all(repository.engine)
-    packaged = load_policy()
-    bootstrap = charging_candidate_from(packaged, [(10.0, 17.0, False)], 15.0, 0)
-    assert bootstrap is not None
-    custom = demo("small", robot_count=1, task_count=1)
-    custom.warehouse.cells = [
-        cell for cell in custom.warehouse.cells if (cell.x, cell.y) != (4, 3)
-    ]
-    generated = generate(GeneratorRequest(width=17, height=13, seed=9342, robot_count=2, task_count=3))
-    generated.config.move_energy = 0.7
-    row = {"round": 1, "model": bootstrap.artifact, "latest": {"accepted": bootstrap.id}}
-    assert save_round(repository, 0, row)
-    assert not save_round(repository, 0, row)
-
-    def open_run(client: TestClient, scene: Scenario) -> tuple[str, str]:
-        state = client.post(
-            "/api/simulations", json={"scenario": scene.model_dump(mode="json")}
-        ).raise_for_status().json()
-        return f"/api/simulations/{state['id']}", state["config"]["neural_model_id"]
-
-    with TestClient(create_app(repository)) as client:
-        path, initial_model = open_run(client, custom)
-        assert initial_model == bootstrap.id
-        client.post(path + "/step").raise_for_status()
-        state = client.post(path + "/pause").raise_for_status().json()
-        # Live experience never edits the served weights.
-        assert state["config"]["neural_model_id"] == bootstrap.id
-        assert client.get("/api/neural").raise_for_status().json()["replay_layouts"] == 1
-
-        path, new_model = open_run(client, generated)
-        assert new_model == bootstrap.id
-        newer = {"round": 2, "model": packaged.artifact, "latest": {"accepted": packaged.id}}
-        assert save_round(repository, 1, newer)
-        assert not save_round(repository, 1, row)
-        client.post(path + "/speed", json={"speed": 512}).raise_for_status()
-        client.post(path + "/training-start").raise_for_status()
-        for _ in range(250):
-            attempt = client.get(path).raise_for_status().json()["training_loop"]["last_result"]
-            if attempt is not None:
-                break
-            time.sleep(0.01)
-        assert attempt and attempt["status"] == "COMPLETED"
-        assert attempt["checkpoint"] == "saved"
-        assert client.get(path).json()["config"]["neural_model_id"] == packaged.id
-        client.post(path + "/training-stop").raise_for_status()
-        latest = client.get("/api/neural").raise_for_status().json()
-        assert latest["id"] == packaged.id and latest["updates"] == 1
-        assert latest["replay_layouts"] == 2
-        assert open_run(client, custom)[1] == packaged.id
-        record = repository.get("neural_policy", "live")
-        assert record is not None and record["adopted_round"] == 2
-        memories = live_memories(repository)
-        assert len(memories) == 2 and all(m.motion or m.dispatch for m in memories)
-        assert {m.source_layout for m in memories} == set(record["replay"])
-
-    with TestClient(create_app(repository)) as client:
-        assert open_run(client, generated)[1] == packaged.id
-        assert client.get("/api/neural").raise_for_status().json()["replay_layouts"] == 2
-
-
-def test_aisle_learning_fits_wait_scores_without_changing_passage_decisions() -> None:
-    parent = load_policy()
-    candidate = aisle_candidate_from(parent, [(120, 4.0), (140, 8.0)], 0)
-    assert candidate is not None
-    assert candidate.id != parent.id
-    assert parent.waiting_weights is None
-    candidate = NeuralPolicy(candidate.artifact)
-    features = (0.0,) * FEATURE_COUNT
-    threshold, penalty = candidate.waiting_weights or (0, 0.0)
-    assert threshold > 0 and penalty > 0
-    wait = Action("move", (3, 3), features, wait_streak=threshold)
-    passage = Action("move", (3, 3), features, narrow_passage=True, wait_streak=threshold)
-    earlier = Action("move", (3, 3), features, wait_streak=threshold - 1)
-    assert candidate.scores([wait]) == pytest.approx([parent.scores([wait])[0] - penalty])
-    assert candidate.scores([passage]) == parent.scores([passage])
-    assert candidate.scores([earlier]) == parent.scores([earlier])
-
-
 def test_neural_motion_accounts_for_a_robot_that_cannot_move() -> None:
     scene = demo("small")
     scene.config.control = "neural"
@@ -508,21 +679,6 @@ def test_neural_motion_accounts_for_a_robot_that_cannot_move() -> None:
     assert new[stuck.id] == stuck.position
     assert engine.motion_grid is not None
     assert not engine.motion_grid.walkable(stuck.position)
-
-
-def test_charging_candidate_learns_reserve_and_prefers_short_available_route() -> None:
-    policy = load_policy()
-    samples = [(12.0, 16.0, False), (10.0, 25.0, True)]
-    candidate = charging_candidate_from(policy, samples, 15.0, 0)
-    assert candidate is not None and candidate.id != policy.id
-    weights = NeuralPolicy(candidate.artifact).charging_weights
-    assert weights is not None and weights[0] > 15.0
-    near = ChargingFeatures(48.0, 8.0, 8.0, 0.4, False, redirecting=True)
-    far = ChargingFeatures(48.0, 26.0, 8.0, 0.4, False, redirecting=True)
-    healthy = ChargingFeatures(100.0, 8.0, 8.0, 0.4, False)
-    assert charging_score(near, weights) > charging_score(far, weights)
-    weak = ChargingFeatures(25.0, 8.0, 8.0, 0.4, False)
-    assert charging_score(weak, weights) > charging_score(healthy, weights)
 
 
 def test_low_battery_charging_keeps_wait_and_steps_toward_the_charger() -> None:
@@ -546,87 +702,6 @@ def test_low_battery_charging_keeps_wait_and_steps_toward_the_charger() -> None:
     assert (4, robot.home[1]) in {action.target for action in actions}
 
 
-def test_charging_candidates_skip_unreachable_and_claimed_stations() -> None:
-    scene = demo("small")
-    engine = Engine(scene, "charging-options")
-    robot = engine.state.robots[0]
-    occupied, reserved, blocked = engine.grid.chargers[1:]
-    robot.battery = 50.0
-    available = dispatch_actions(
-        engine.state,
-        engine.grid,
-        robot,
-        [],
-        set(),
-        {reserved},
-        {occupied},
-        charging_grid=Grid(scene.warehouse, {blocked}),
-    )
-    assert [action.target for action in available if action.kind == "charge"] == [robot.position]
-    robot.battery = 0.0
-    available = dispatch_actions(
-        engine.state,
-        engine.grid,
-        robot,
-        [],
-        set(),
-        {reserved},
-        {occupied},
-        charging_grid=Grid(scene.warehouse, {blocked, robot.position}),
-    )
-    assert [action.target for action in available if action.kind == "charge"] == [robot.position]
-
-
-def test_neural_driver_retargets_an_occupied_charger_before_depletion() -> None:
-    scene = demo("small")
-    scene.config.control = "neural"
-    scene.robots = scene.robots[:2]
-    base = load_policy()
-    weights = (40.0, 12.0, 1.0, 12, 20.0)
-    policy = NeuralPolicy(
-        {
-            **base.artifact,
-            "charging_weights": weights,
-            "id": weight_id(base.artifact["layers"], charging_weights=weights),
-        }
-    )
-    engine = Engine(scene, "retarget-charger", policy=policy)
-    robot, other = engine.state.robots
-    robot.position, robot.battery = (5, 12), 7.0
-    robot.mode, robot.goal = "RETURN", other.position
-    engine.neural_charging.add(robot.id)
-    engine.motion_waits[robot.id] = 20
-    engine.set_available(other.id, False)
-    engine._neural_dispatch()
-    assert robot.goal == (4, 12)
-    assert robot.id in engine.neural_charging
-    assert {decision.action for decision in engine.state.neural_decisions} == {"charge"}
-
-
-def test_checkpoint_can_trade_short_passage_wait_for_fewer_depleted_robots() -> None:
-    old = AttemptScore(
-        completed=10,
-        ticks=2,
-        finished=False,
-        stalled=False,
-        passage_wait=[0, 4, 8],
-        longest_wait=[0, 4, 5],
-        depleted_robots=2,
-    )
-    safer = old.model_copy(
-        update={
-            "completed": 11,
-            "depleted_robots": 0,
-            "passage_wait": [0, 6, 30],
-            "longest_wait": [0, 5, 15],
-        }
-    )
-    assert safer.improves(old)
-    assert not safer.model_copy(update={"completed": 9}).improves(old)
-    assert not safer.model_copy(update={"longest_wait": [0, 5, 31]}).improves(old)
-    assert not safer.model_copy(update={"depleted_robots": 2}).improves(old)
-
-
 def test_collision_filter_uses_next_ranked_neural_actions() -> None:
     original = {"a": (0, 0), "b": (1, 0), "c": (2, 1)}
     ranked = {
@@ -646,4 +721,14 @@ def test_joint_neural_choice_can_clear_a_queue_without_allowing_a_swap() -> None
         "b": [(8.0, (0, 0)), (6.0, (1, 0)), (3.0, (1, 1))],
     }
     assert resolve_moves(origins, ranked)[0] == origins
-    assert simultaneous_moves(origins, ranked) == {"a": (1, 0), "b": (1, 1), "parked": (0, 1)}
+    assert joint_moves(origins, ranked) == {"a": (1, 0), "b": (1, 1), "parked": (0, 1)}
+
+
+def test_run_progress_keeps_a_bounded_curve_with_the_latest_point() -> None:
+    progress = RunProgress(run=1, attempt=None)
+    for tick in range(1, 5001):
+        progress.add({"tick": tick, "completed": tick // 100}, final=tick == 5000)
+    assert len(progress.points) <= 2 * PROGRESS_POINTS
+    assert progress.points[0]["tick"] == 1 and progress.points[-1]["tick"] == 5000
+    ticks = [point["tick"] for point in progress.points]
+    assert ticks == sorted(set(ticks))

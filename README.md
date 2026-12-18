@@ -73,18 +73,15 @@ Vite a Nginx proxy `/api` a `/ws` na backend. `DATABASE_URL` lze nastavit jako p
 
 V **Strojové učení → Otevřít ukázkový sklad** spustíte simulaci, ve které neuronová síť vybírá úkoly, nabíječky a jednotlivé kroky robotů. Stejné řízení používají vlastní i vygenerované sklady. Simulátor vykonává povolené akce a kontroluje průchodnost, kolize a energii.
 
-Flotila používá jeden společný model. Běžná simulace i **samoběžný trénink** každých 64 kroků ukládají zkušenosti z pohybu a přeprav, ale váhy sítě přímo nemění. Váhy mění jen ověřovací trénink níže: nový model přijme, až když na dosud neviděných vygenerovaných skladech nezhorší žádnou mapu. Běžící i nové simulace pak ověřený model převezmou. Zkušenosti z posledních 16 map a převzatý model zůstávají v PostgreSQL i po restartu aplikace. Na stránce **Strojové učení** uvidíte použitý model i počet aktualizací a map v paměti tréninku.
+Flotila používá jeden společný model a **učí se sama z každého běhu** (posilované učení, REINFORCE). Každých 64 kroků a na konci běhu síť upraví své váhy podle toho, co se stalo. Odměnu dostane za postup k cíli a doručení. Ztrácí ji za každý krok navíc, čekání a za návrh pohybu, který by vedl ke kolizi. V 5 % rozhodnutí zkusí jinou možnost, aby objevila kratší trasy. Z neúspěšného pokusu se učí jen tolik, jak pravděpodobný byl podle sítě, aby se rozhodování časem neztuhlo. Aby se učení ustálilo, krok učení se na každé mapě postupně zmenšuje, jedna aktualizace smí rozhodování změnit jen omezeně a po třech neúspěšných bězích za sebou se síť vrátí k ověřeným vahám, se kterými na dané mapě dokončila tři běhy v řadě. Ověřené váhy, které znovu selžou, zahodí, a když žádné nezbydou, začne na mapě znovu od předtrénovaných vah. Nové váhy hned převezmou všechny běžící i další simulace. Ukládají se do PostgreSQL, takže učení pokračuje i po restartu. Do rozhodování nevstupují žádná ručně psaná pravidla, jen bezpečnostní omezení (zdi, energie) a centrální validátor, který kolizi nikdy neprovede. Kroky celé flotily se vybírají společně jako kombinace bez kolizí s nejvyšším součtem skóre sítě.
+
+Na stránce **Strojové učení** je křivka učení pro každý sklad (kroky, ujeté buňky, kolizní návrhy po bězích) a tabulka posledních běhů. Přímo u živé simulace panel **Učení sítě v této simulaci** ukazuje výsledky jejích běhů, průběh aktuálního běhu proti prvnímu, nejlepšímu a předchozímu, aktualizace vah, podíl tahů podle první volby sítě a stav pojistek učení. **Samoběžný trénink** v simulaci opakuje stejný sklad pořád dokola a síť se z každého pokusu učí. **Začít učení znovu** vrátí předtrénované váhy a smaže historii.
 
 Každý běh má ve výchozím nastavení limit 4 000 kroků. V JSON konfiguraci scénáře ho lze změnit polem `config.max_ticks`. Samoběžný trénink po dosažení limitu ukončí pokus a spustí další se stejným limitem.
 
-Ověřovací trénink běží jako samostatný proces souběžně s aplikací. V každém kole vygeneruje 7 různých skladů, přidá k nim zkušenosti z živých jízd, navrhne kandidáty a ověří je na dalších neviděných skladech. Po zastavení naváže na poslední kolo uložené v PostgreSQL. `--rounds 1` vyhodnotí jedno kolo a `--dry-run` vynechá ukládání výsledků do databáze.
+Měření na 6 skladech × 30 kol, bez průzkumu: na trénovaných skladech o 7,4 % méně kroků a o 10,6 % kratší trasy, kolizních návrhů zhruba stejně. Na 6 neviděných skladech o 5,6 % méně kroků a o 5,9 % kratší trasy, kolizních návrhů tam ale o 16 % přibylo. [Algoritmus, měření a omezení](docs/experiments/neural-online-rl/report.md).
 
-```bash
-cd apps/backend
-uv run python -m app.neural.shared --continuous --workers 2
-```
-
-Výchozí síť před průběžným učením dokončila 22 z 24 testovacích scénářů. Dva běhy se zastavily v úzkých průjezdech. [Trénink, archivní měření a reprodukce](docs/experiments/neural-fleet/report.md).
+Předtrénovaná síť (archivní měření s dřívějším výběrem tahů) dokončila 22 z 24 testovacích scénářů. [Předtrénování a archivní měření](docs/experiments/neural-fleet/report.md).
 
 ## Vlastní generované sklady
 

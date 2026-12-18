@@ -19,8 +19,7 @@ from app.core.generator import GeneratorRequest, generate
 from app.domain.models import Scenario, SimulationState, TransportTask, Warehouse
 from app.experiments.service import Experiments
 from app.learning.service import Learning, LearningRequest
-from app.neural.online import OnlineLearning
-from app.neural.shared import shared_policy, shared_summary
+from app.neural.online import ExperienceBuffer, OnlineLearning
 from app.persistence.database import Repository
 from app.schemas.requests import (
     AvailabilityRequest,
@@ -45,7 +44,7 @@ def create_app(database: Repository | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        await asyncio.to_thread(lambda: online.restore(shared_policy(repository)))
+        await asyncio.to_thread(online.restore)
         # Persisted RUNNING jobs lost their process at restart; never pretend they survived.
         for job in await asyncio.to_thread(repository.list, "experiment"):
             if job["status"] == "RUNNING":
@@ -232,7 +231,21 @@ def create_app(database: Repository | None = None) -> FastAPI:
 
     @app.get("/api/neural")
     def neural_model() -> dict[str, Any]:
-        return {**online.overview(), "shared_training": shared_summary(repository)}
+        return online.overview()
+
+    @app.post("/api/neural/reset")
+    async def reset_neural_model() -> dict[str, Any]:
+        """Forget online updates; running simulations continue with the pretrained weights."""
+        async with session_changes:
+            for session in list(sessions.values()):
+                async with session.lock:
+                    session.engine.experience = ExperienceBuffer()
+                    session.retry_samples = []
+            await asyncio.to_thread(online.reset)
+            for session in list(sessions.values()):
+                async with session.lock:
+                    session.sync_policy()
+        return online.overview()
 
     @app.get("/api/learning")
     def learning_overview() -> dict[str, Any]:
@@ -321,6 +334,13 @@ def create_app(database: Repository | None = None) -> FastAPI:
         session = session_for(sid)
         async with session.lock:
             return session.engine.state.model_copy(deep=True)
+
+    @app.get("/api/simulations/{sid}/learning")
+    async def simulation_learning(sid: str) -> dict[str, object]:
+        """Learning curve, run progress and weight updates of one live simulation."""
+        session = session_for(sid)
+        async with session.lock:
+            return session.learning_view()
 
     @app.delete("/api/simulations/{sid}", status_code=204)
     async def delete_simulation(sid: str) -> Response:

@@ -10,27 +10,28 @@ Všechny živé simulace řídí jedna společná neuronová síť (MLP 44 → 4
 | centrální validátor nikdy neprovede kolizi ani prohození pozic | kdy a kam jet nabíjet, kdy parkovat nebo čekat |
 | s kriticky nízkou baterií na cestě k nabíječce robot jen čeká nebo jede blíž | každý krok: kudy jet, kdy uhnout, kdy počkat |
 | nemožné přiřazení (nosnost, energie) se síti nenabídne | jak se vyhnout přeplněným místům a kolizním návrhům |
+| na nakládce nebo vykládce, kterou potřebuje nedokončený úkol, robot nesmí zůstat nečinně stát, pokud má kam odjet | kam z ní odjede |
 
-Kroky celé flotily se vybírají společně. Hledá se kombinace bez kolizí s nejvyšším součtem skóre sítě (Hungarian přiřazení s větvením přes zakázaná prohození). Jeden robot tak může uhnout, když to celé flotile přinese víc než čekání obou. O uhnutí rozhodují skóre sítě, ne pevné pravidlo.
+Kroky celé flotily se vybírají společně. Hledá se kombinace bez kolizí s nejvyšším součtem skóre sítě (Hungarian přiřazení s větvením přes zakázaná prohození). Jeden robot tak může uhnout, když to celé flotile přinese víc než čekání obou. O uhnutí rozhodují skóre sítě, ne pevné pravidlo. Skupiny robotů, které si nekonkurují o žádnou buňku, se řeší zvlášť. Když se hledání v některé skupině nevejde do limitu, použije se pro ni jednodušší bezkolizní výběr a v událostech simulace se objeví `NEURAL_SEARCH_LIMIT`.
 
 ## Algoritmus
 
 Policy je softmax skóre sítě přes možnosti jednoho rozhodnutí (teplota 3). Učení používá REINFORCE s klouzavým baseline (`apps/backend/app/neural/online.py`):
 
-- **pohyb**: odměna za krok = zkrácení vzdálenosti k cíli − 0,2 za každý tick, +1,5 za dojetí do cíle a −1 při kolizním návrhu. Výnos je diskontovaný součet přes 12 ticků (γ = 0,9). Kratší trasa a méně kroků tedy dávají vyšší výnos;
+- **pohyb**: odměna za krok = zkrácení vzdálenosti k cíli − 0,2 za každý tick, +1,5 za dojetí do cíle a −1 při kolizním návrhu. Výnos je diskontovaný součet přes 12 ticků (γ = 0,9). Od výnosu se odečte, co by ze stejného místa vynesla volná nejkratší cesta. Volba se tak hodnotí podle toho, co ztratila, a ne podle toho, jak blízko cíli už robot byl;
 - **kolizní návrh**: akce, kterou síť chtěla a která se kvůli kolizi neprovedla, dostane přímo zápornou výhodu −1;
-- **dispečink**: optimistická doba úkolu, nabíjení nebo parkování dělená skutečnou dobou. Nedokončené přiřazení při selhání běhu dostane −1;
-- **průzkum**: v 5 % rozhodnutí síť zkusí náhodnou povolenou možnost, aby objevila kratší trasy. Generátor je seedovaný, takže běh je pro dané váhy reprodukovatelný. Headless experimenty se spouštějí bez průzkumu;
-- **vážení průzkumu**: flotila nelosuje podle softmaxu, ale bere možnost s nejvyšším skóre a v 5 % případů náhodnou. Rozhodnutí, které dopadlo hůř než obvykle, se proto váží oříznutým poměrem min(1, p / b): p je pravděpodobnost zvolené možnosti podle sítě a b pravděpodobnost, že ji flotila skutečně zvolila. Rozhodnutí, které dopadlo lépe, si nechá plnou váhu (viz Ztuhnutí sítě);
-- **aktualizace**: každých 64 ticků a na konci běhu jeden krok gradientu (ořez normy gradientu na 1, slabé přitažení k předtrénovaným vahám). Nové váhy se uloží do PostgreSQL a od dalšího ticku je používají všechny běžící i nové simulace. Po restartu se obnoví.
+- **dispečink**: podíl skutečné doby jízdy, který byl užitečný, tedy cesta s nákladem, nakládka a vykládka, nebo samotné nabíjení. Prázdná cesta k nakládce nebo nabíječce se nepočítá, jinak by síť dostávala odměnu za výběr vzdálených úkolů. Nedokončené přiřazení při selhání běhu dostane −1;
+- **průzkum**: v 1 % rozhodnutí flotila zkusí náhodnou povolenou možnost. Náhodný tah se opravdu provede, pokud nevede ke kolizi, a nepočítá se jako kolizní návrh. Generátor je seedovaný, takže běh je pro dané váhy reprodukovatelný. Headless experimenty se spouštějí bez průzkumu;
+- **vážení průzkumu**: rozhodnutí, které dopadlo hůř než obvykle, se váží oříznutým poměrem min(1, p / b): p je pravděpodobnost zvolené možnosti podle sítě a b pravděpodobnost, že ji flotila skutečně zvolila. Rozhodnutí, které dopadlo lépe, si nechá plnou váhu;
+- **aktualizace**: každých 64 ticků a na konci běhu jeden krok gradientu (ořez normy gradientu na 1, slabé přitažení k předtrénovaným vahám). Nové váhy se uloží do PostgreSQL a od dalšího ticku je používají všechny běžící i nové simulace. Po restartu se obnoví. Poslední aktualizace a výsledek běhu se ukládají najednou.
 
 ## Stabilita učení
 
-Bez dalších pojistek se síť na velkém skladu nejdřív zlepšovala a po zhruba 2 500 aktualizacích se začala zhoršovat, až skončila v opakovaném zaseknutí flotily (viz níže). Učení proto má tři pojistky:
+Aby se váhy ustálily a síť se z jednoho nepovedeného období nezkazila, má učení tyto pojistky:
 
 - **zmenšování kroku**: učební krok na mapě je 0,01 / √(1 + aktualizace na mapě / 500), nejméně 0,002. Váhy se tak postupně ustálí a nepřestávají se pořád posouvat. Každá nová mapa začíná s plným krokem;
-- **omezení změny politiky (trust region)**: jedna aktualizace smí změnit rozhodování sítě nejvýš o průměrnou KL divergenci 0,0005 na rozhodnutí. Větší krok se půlí, dokud se do limitu nevejde. Běžný krok má 0,0001–0,0004 a limit se uplatní hlavně při zaseknutí, kdy gradient vyskočí;
-- **návrat k ověřeným vahám**: váhy se na mapě stanou ověřenými, až s nimi síť dokončí tři běhy za sebou. Pro každou mapu se drží nejvýš tři ověřené sady, napřed ta s nejdelší řadou dokončení. Po třech neúspěšných bězích za sebou se síť vrátí k nejlepším ověřeným vahám a učí se dál od nich;
+- **omezení změny politiky (trust region)**: jedna aktualizace smí změnit rozhodování sítě nejvýš o průměrnou KL divergenci 0,0005 na rozhodnutí. Větší krok se půlí, dokud se do limitu nevejde. Běžný krok má 0,0001–0,0004 a limit se uplatní hlavně při zaseknutí, kdy gradient vyskočí. Když se nevejde ani nejmenší zkoušený krok, aktualizace se zahodí a váhy zůstanou beze změny;
+- **návrat k ověřeným vahám**: váhy se na mapě stanou ověřenými, až s nimi síť dokončí tři běhy za sebou. Počítají se jen dokončené a neúspěšné běhy, ne běhy zastavené uživatelem. Pro každou mapu se drží nejvýš tři ověřené sady, napřed ta s nejdelší řadou dokončení. Po třech neúspěšných bězích za sebou se síť vrátí k nejlepším ověřeným vahám a učí se dál od nich;
 - **zahození nespolehlivých vah**: když obnovené váhy znovu třikrát za sebou selžou, než dokončí jediný běh, nebo už byly obnovené třikrát, zahodí se a přijde na řadu další ověřená sada;
 - **nový začátek**: když na mapě nezbydou žádné ověřené váhy a zároveň se právě zahodily, nebo z posledních 15 běhů dříve dokončené mapy doběhla méně než třetina, začne učení znovu od předtrénovaných vah.
 
@@ -38,11 +39,99 @@ Váhy jsou sdílené, takže návrat i nový začátek platí pro všechny mapy.
 
 Pojistky nemění rozhodování sítě, jen to, jak velké změny vah se z jednoho běhu naučí. Matematiku gradientu ověřuje porovnání s numerickou derivací (relativní chyba 10⁻⁷).
 
+Výchozí váhy vznikly učením s učitelem (napodobování klasického plánovače, `scripts/train-neural-fleet.py`). Od nich se síť dál učí sama.
+
+## Měření
+
+Všechna měření v této části vznikla se současnou verzí kódu. `scripts/online-learning-curve.py` spouští stejnou smyčku jako opakovaný trénink v živé session.
+
+### Malé sklady a přenos na neviděné mapy
+
+Šest vygenerovaných skladů (20×16 až 28×20, 4–8 robotů, 24–40 úkolů, polovina s jednoproudým průjezdem v obou směrech) se střídá 30 kol. Před učením a po něm se síť vyhodnotí bez průzkumu a bez učení, na stejných šesti skladech a na šesti dalších, které se k učení nikdy nepoužily. Celý pokus se opakoval třikrát, pokaždé s jinými sklady. Tabulka je průměr ze všech tří opakování, tedy z 18 trénovaných a 18 neviděných skladů.
+
+| Bez průzkumu, průměr na sklad | Před učením | Po 30 kolech | Změna |
+|---|---:|---:|---:|
+| **Trénované sklady** – dokončeno | 18/18 | 18/18 | |
+| kroky do dokončení | 476,4 | 466,8 | −2,0 % |
+| ujeté buňky | 2 127 | 1 902 | −10,6 % |
+| kolizní návrhy | 52,9 | 44,9 | −15 % |
+| čekání (robot-ticky) | 6,4 | 11,1 | +73 % |
+| **Neviděné sklady** – dokončeno | 18/18 | 18/18 | |
+| kroky do dokončení | 483,8 | 479,6 | −0,9 % |
+| ujeté buňky | 2 108 | 1 911 | −9,3 % |
+| kolizní návrhy | 44,6 | 44,3 | −0,5 % |
+| čekání (robot-ticky) | 5,4 | 9,6 | +77 % |
+
+Jednotlivá opakování (změna kroků / ujetých buněk):
+
+| Seed skladů | Trénované | Neviděné |
+|---|---:|---:|
+| 930000 ([data](curve.json)) | −3,1 % / −11,7 % | −7,1 % / −12,5 % |
+| 950000 ([data](curve-950000.json)) | −5,2 % / −11,8 % | −0,2 % / −7,2 % |
+| 970000 ([data](curve-970000.json)) | +2,8 % / −8,2 % | +4,6 % / −8,3 % |
+
+Kratší trasy vyšly ve všech šesti srovnáních a přenášejí se i na neviděné sklady. Počet kroků do dokončení se na malých skladech spolehlivě nezlepšuje: průměr klesl jen o 1–2 % a jedno opakování ze tří se zhoršilo. Všech 540 učicích běhů se dokončilo.
+
+### Dlouhé učení na velkých skladech
+
+Opakovaný trénink od předtrénovaných vah s 32 roboty a 200 úkoly. Průměry dokončených běhů.
+
+Sklad 45 × 64 ([scénář](generated-45x64-scenario.json)), 300 běhů, dvě opakování s jiným seedem průzkumu ([data](stability-45x64.json), [data](stability-45x64-offset1000.json)):
+
+| Běhy | Dokončeno | Kroky | Ujeté buňky | Kolizní návrhy |
+|---|---:|---:|---:|---:|
+| 1–50 | 49/50, 43/50 | 1 297, 1 297 | 25 792, 25 447 | 540, 371 |
+| 51–100 | 50/50, 50/50 | 1 242, 1 247 | 24 388, 24 403 | 376, 381 |
+| 101–150 | 50/50, 50/50 | 1 252, 1 279 | 24 184, 24 639 | 383, 390 |
+| 151–200 | 50/50, 50/50 | 1 224, 1 235 | 23 445, 24 052 | 370, 384 |
+| 201–250 | 49/50, 50/50 | 1 217, 1 221 | 23 075, 23 477 | 367, 379 |
+| 251–300 | 50/50, 50/50 | 1 196, 1 201 | 22 817, 23 201 | 367, 379 |
+
+Od 51. běhu se dokončilo 499 z 500 běhů. Proti prvním 50 běhům je posledních 50 o 7–8 % rychlejších s o 9–12 % kratšími trasami.
+
+Sklad 64 × 64 ([scénář](generated-64x64-scenario.json)), 200 běhů ([data](stability-64x64.json)):
+
+| Běhy | Dokončeno | Kroky | Ujeté buňky | Kolizní návrhy |
+|---|---:|---:|---:|---:|
+| 1–20 | 10/20 | 1 837 | 38 583 | 680 |
+| 21–40 | 20/20 | 1 822 | 35 889 | 504 |
+| 41–60 | 20/20 | 1 753 | 34 215 | 430 |
+| 61–100 | 40/40 | 1 698 | 33 216 | 426 |
+| 101–140 | 40/40 | 1 677 | 32 625 | 408 |
+| 141–180 | 40/40 | 1 574 | 31 208 | 391 |
+| 181–200 | 20/20 | 1 548 | 30 658 | 401 |
+
+Předtrénovaná síť se na tomto skladu v prvních bězích zasekává. Od 13. běhu se dokončilo všech 188 běhů a mezi běhy 21–40 a 181–200 kleslo kroků o 15 % a ujetých buněk o 15 %. Návrat k ověřeným vahám ani nový začátek nebyly v žádném ze tří dlouhých pokusů potřeba.
+
+### Co rozhodlo o stabilitě
+
+- **Velikost průzkumu.** Na skladu 64 × 64 (ještě bez pravidla o stání na stanici) se s 5 % průzkumu dokončilo 9 ze 160 běhů, s 2 % 2 ze 40, a bez průzkumu pohybu 3 ze 40. S 1 % se ve čtyřech opakováních dokončilo 35, 30, 29 a 29 ze 40 běhů a po rozjezdu téměř všechny.
+- **Stání na stanici.** Bez tohoto pravidla se na obou velkých skladech po zhruba 110 bězích dokončovalo jen 55–92 % běhů podle úseku. Robot po doručení zůstal nečinně stát na vykládce, další robot kolem ní kroužil, dokud se nevybil, a zablokoval zbytek běhu. Síť ve vstupech nemá, že na stanici stojí, takže se to nemohla naučit. Pokračování ze stejných vah od 101. běhu: s pravidlem 150 ze 150 dokončených, bez něj 121 ze 150.
+
+Data těchto pomocných pokusů nejsou v repozitáři.
+
+### Omezení
+
+- jde o generované sklady a malý počet opakování, bez testu statistické významnosti;
+- velké sklady se vyhodnocují přímo během učení (s 1 % průzkumu), ne na neviděných mapách;
+- naučené chování na malých skladech víc čeká;
+- velikost průzkumu a odměny byly vybrány podle pokusů na stejných skladech, na kterých se tu měří. Neviděné sklady se k učení nepoužily, ale k výběru varianty ano.
+
+Vykonané kolize byly ve všech bězích nulové, zabraňuje jim validátor.
+
+## Starší měření s chybou v průzkumu
+
+> Výsledky v této části vznikly s dřívější verzí a **neplatí pro současnou**. Náhodně zvolený tah se v ní nikdy neprovedl: společný výběr tahů ho přepsal původní volbou sítě a síť za něj navíc dostala trest jako za kolizní návrh. Průzkum tedy nic neobjevoval a počty kolizních návrhů jsou nadhodnocené (na skladu 45 × 64 zhruba 1 400 místo 370). Opakování skladu 64 × 64 s dalšími dvěma seedy navíc ukázalo, že úspěch v tabulce níže závisel na seedu: dokončilo se jen 3 a 7 ze 40 běhů.
+
+Dřívější verze této zprávy uváděla na malých skladech −7,4 % kroků a −10,6 % ujetých buněk. To platilo jen pro jednu sadu skladů (seed 930000). Stejná verze na třech sadách dala v průměru −1,0 % kroků a +0,5 % ujetých buněk.
+
+Vysvětlení v části Ztuhnutí sítě je proto také nepřesné. Skóre náhodných možností netlačily dolů jejich špatné výsledky, ale falešné tresty za kolize, protože se náhodné tahy vůbec neprovedly. Vážení min(1, p / b) tento dopad zmírnilo, ale příčinu neodstranilo.
+
 ### Dlouhé učení na velkém skladu
 
 Generovaný sklad 64 × 64 s 32 roboty a 200 úkoly ([scénář](generated-64x64-scenario.json)). Předtrénovaná síť se na něm v prvním běhu zasekne kolem 86–92 doručených úkolů. V živé aplikaci bez pojistek se síť během opakovaného tréninku nejdřív naučila sklad dokončovat a zrychlila z asi 1 750 na 1 450–1 550 kroků. Po zhruba 2 500 aktualizacích se začala zhoršovat. Kolem 4 100. aktualizace skončila v opakovaném zaseknutí (asi 70 doručených úkolů, 10–30 tisíc kolizních návrhů na běh) a ze 130 dalších běhů dokončila jen 3. Tehdy se váhy učily i z jiných map současně.
 
-`scripts/online-learning-curve.py --scenario` opakuje trénink na tomto skladu od předtrénovaných vah se všemi pojistkami, 160 běhů a 3 902 aktualizací ([data](stability-64x64.json)). Průměry dokončených běhů po dvaceti:
+`scripts/online-learning-curve.py --scenario` opakuje trénink na tomto skladu od předtrénovaných vah se všemi pojistkami, 160 běhů a 3 902 aktualizací (data jsou v historii repozitáře, commit f749477). Průměry dokončených běhů po dvaceti:
 
 | Běhy | Dokončeno | Kroky | Ujeté buňky | Kolizní návrhy | Učební krok na konci |
 |---|---:|---:|---:|---:|---:|
@@ -102,46 +191,6 @@ Podíl jistých rozhodnutí zahrnuje i dispečink, kde je síť jistá už od za
 
 Pokračování z živého ztuhlého modelu po 21 340 aktualizacích ([checkpoint](saturated-checkpoint.json), [data](saturation-fixed-resume-45x64.json)) s opravou dokončilo 189 z 200 běhů (94,5 %) kolem 1 190 kroků. Ztuhnutí se nezhoršovalo (asi 70 % jistých rozhodnutí) a ani se samo nevrátilo. Stará verze živé simulace na stejném modelu přitom dokončovala 70–80 %.
 
-Výchozí váhy vznikly učením s učitelem (napodobování klasického plánovače, `scripts/train-neural-fleet.py`). Od nich se síť dál učí sama.
-
-## Měření
-
-`scripts/online-learning-curve.py` spouští stejnou smyčku jako opakovaný trénink v živé session (průzkum, aktualizace po 64 ticích a na konci běhu, limit vzorků, zastavení zaseknuté flotily a pojistky stability). Šest vygenerovaných skladů (20×16 až 28×20, 4–8 robotů, 24–40 úkolů, polovina s jednoproudým průjezdem v obou směrech) se střídá 30 kol, celkem 180 běhů a 1 383 aktualizací vah. Před učením a po něm se síť vyhodnotí bez průzkumu a bez učení. Vyhodnocuje se na stejných šesti skladech a na šesti dalších, které se k učení nikdy nepoužily.
-
-| Bez průzkumu, průměr na sklad | Před učením | Po 30 kolech | Změna |
-|---|---:|---:|---:|
-| **Trénované sklady** – dokončeno | 6/6 | 6/6 | |
-| kroky do dokončení | 474,0 | 438,8 | −7,4 % |
-| ujeté buňky | 2 092 | 1 870 | −10,6 % |
-| kolizní návrhy | 55,5 | 56,7 | +2,1 % |
-| čekání (robot-ticky) | 5,8 | 12,7 | +117 % |
-| **Neviděné sklady** – dokončeno | 6/6 | 6/6 | |
-| kroky do dokončení | 482,8 | 456,0 | −5,6 % |
-| ujeté buňky | 2 130 | 2 005 | −5,9 % |
-| kolizní návrhy | 42,5 | 49,3 | +16 % |
-| čekání (robot-ticky) | 5,3 | 11,8 | +122 % |
-
-Průměr všech šesti skladů během učení (s průzkumem) po pětici kol:
-
-| Kola | Dokončeno | Kroky | Ujeté buňky | Kolizní návrhy |
-|---|---:|---:|---:|---:|
-| 1–5 | 30/30 | 466 | 2 105 | 139 |
-| 6–10 | 30/30 | 478 | 2 101 | 135 |
-| 11–15 | 30/30 | 464 | 1 901 | 131 |
-| 16–20 | 30/30 | 448 | 1 861 | 130 |
-| 21–25 | 30/30 | 452 | 1 856 | 120 |
-| 26–30 | 30/30 | 454 | 1 938 | 134 |
-
-Vykonané kolize byly ve všech bězích nulové; zabraňuje jim validátor. Výsledky ukazují, že se síť z opakovaných běhů učí rychlejší a kratší jízdu a že se zlepšení částečně přenese i na neviděné sklady. Pozor ale na omezení:
-
-- zlepšení je mírné a vzorek malý (12 skladů, jeden seed učení), bez testu statistické významnosti;
-- na neviděných skladech se zrychlení přenese jen částečně a kolizních návrhů tam přibylo; na trénovaných skladech jich je zhruba stejně;
-- naučené chování víc čeká, což je obvyklá cena za kratší trasy v provozu;
-- křivka po zhruba 15 kolech přestane klesat a mírně kolísá, protože průzkum i aktualizace pokračují;
-- parametry (teplota, učební krok, odměna za provoz, pojistky stability) byly vybrány podle krátkých pokusů na trénovacích skladech se seedem 930000 a na velkém skladu níže.
-
-Kompletní data: [curve.json](curve.json).
-
 ## Reprodukce
 
 ```bash
@@ -149,16 +198,19 @@ uv run --directory apps/backend python ../../scripts/online-learning-curve.py \
   --runs 30 --layouts 6 --output ../../docs/experiments/neural-online-rl/curve.json
 ```
 
-Dlouhé učení na jednom skladu a navázání na uložený checkpoint:
+Další sady skladů: `--seed 950000 --holdout-seed 960000` a `--seed 970000 --holdout-seed 980000`.
+
+Dlouhé učení na jednom skladu (druhé opakování skladu 45 × 64 má navíc `--exploration-offset 1000`):
 
 ```bash
 uv run --directory apps/backend python ../../scripts/online-learning-curve.py \
   --scenario ../../docs/experiments/neural-online-rl/generated-64x64-scenario.json \
-  --runs 160 --output ../../docs/experiments/neural-online-rl/stability-64x64.json
+  --runs 200 --output ../../docs/experiments/neural-online-rl/stability-64x64.json
 uv run --directory apps/backend python ../../scripts/online-learning-curve.py \
   --scenario ../../docs/experiments/neural-online-rl/generated-45x64-scenario.json \
-  --resume ../../docs/experiments/neural-online-rl/collapsed-checkpoint.json \
-  --runs 100 --output ../../docs/experiments/neural-online-rl/resume-45x64.json
+  --runs 300 --output ../../docs/experiments/neural-online-rl/stability-45x64.json
 ```
+
+Přepínač `--resume` naváže na uložený checkpoint.
 
 V aplikaci ukazuje stránka **Strojové učení** křivku učení každého skladu z historie doběhnutých běhů. Tlačítko **Začít učení znovu** vrátí předtrénované váhy a smaže historii.

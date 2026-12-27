@@ -177,12 +177,12 @@ def test_failed_checkpoint_keeps_the_weights_until_it_is_saved(
         control.setattr(repo, "save", failed_save)
         assert learner.learn(samples) is None
         assert learner.current() is base and learner.summary()["updates"] == 0
-    learned = learner.learn(samples)
-    assert learned is not None and learned.id != base.id
+    commit = learner.learn(samples)
+    assert commit is not None and commit.policy.id != base.id
     assert learner.summary()["updates"] == 1 and learner.summary()["learned_samples"] == 1
     restored = OnlineLearning(repo)
     restored.restore()
-    assert restored.current().id == learned.id
+    assert restored.current().id == commit.policy.id
     repo.engine.dispose()
 
 
@@ -351,9 +351,8 @@ def test_learner_returns_to_trusted_weights_and_saves_the_records(tmp_path: Path
     samples = [Experience((wait, step), 1, -1.0, "conflict")]
 
     def run(status: str) -> None:
-        learner.learn(samples, "a")
         result = {"layout": "a", "status": status, "ticks": 120, "delivered": 1}
-        assert learner.record_run(result)
+        assert learner.learn(samples, "a", result)
 
     for _ in range(TRUST_STREAK):
         run("COMPLETED")
@@ -455,7 +454,8 @@ def test_repeated_training_restarts_and_stops(
     Base.metadata.create_all(repo.engine)
     scenario = demo("small")
     if should_complete:
-        scenario.tasks = scenario.tasks[:1]
+        # Several trips: a single ideal one would leave the network nothing to learn.
+        scenario.tasks = scenario.tasks[:4]
     else:
         for task in scenario.tasks:
             task.payload_weight = 1000
@@ -721,7 +721,7 @@ def test_joint_neural_choice_can_clear_a_queue_without_allowing_a_swap() -> None
         "b": [(8.0, (0, 0)), (6.0, (1, 0)), (3.0, (1, 1))],
     }
     assert resolve_moves(origins, ranked)[0] == origins
-    assert joint_moves(origins, ranked) == {"a": (1, 0), "b": (1, 1), "parked": (0, 1)}
+    assert joint_moves(origins, ranked) == ({"a": (1, 0), "b": (1, 1), "parked": (0, 1)}, [])
 
 
 def test_run_progress_keeps_a_bounded_curve_with_the_latest_point() -> None:

@@ -15,6 +15,7 @@ from app.neural.online import (
     UPDATE_TICKS,
     Experience,
     ExperienceBuffer,
+    LearningCommit,
     OnlineLearning,
 )
 from app.persistence.database import Repository
@@ -66,6 +67,8 @@ class SimulationSession:
     ):
         self.online = online
         self.retry_samples: list[Experience] = []
+        # A weight update or a run's outcome is not in the database yet and will be retried.
+        self.save_pending = False
         self.last_update_tick = 0
         self.attempt_updates = 0
         self.attempt_samples = 0
@@ -126,40 +129,56 @@ class SimulationSession:
         samples = (self.retry_samples + ([] if self.training_invalid else fresh))[
             -MAX_UPDATE_SAMPLES:
         ]
-        if samples:
-            if not await asyncio.to_thread(self.online.learn, samples, self.layout):
-                self.retry_samples = samples
+        result = self.result() if state.status in TERMINAL and not self.result_recorded else None
+        if samples or result:
+            commit = await asyncio.to_thread(self.online.learn, samples, self.layout, result)
+            if commit is None:
+                self.retry_samples, self.save_pending = samples, True
                 return
-            self.retry_samples = []
-            self.attempt_samples += len(samples)
-            self.attempt_updates += 1
-            self.log_update(samples)
+            self.retry_samples, self.save_pending = [], False
+            self.result_recorded = self.result_recorded or result is not None
+            if commit.stats:
+                if commit.stats.accepted:
+                    self.attempt_samples += len(samples)
+                    self.attempt_updates += 1
+                self.log_update(samples, commit)
+        # After a rollback this already is the restored policy, for the next run.
         self.sync_policy()
-        if state.status in TERMINAL and not self.result_recorded and not self.retry_samples:
-            self.result_recorded = await asyncio.to_thread(self.online.record_run, self.result())
-            # A rollback to this layout's best weights applies to the next run.
-            self.sync_policy()
 
-    def log_update(self, samples: list[Experience]) -> None:
+    def forget_learning(self) -> None:
+        """Drop everything learned or shown before the shared network was reset."""
+        self.engine.experience = ExperienceBuffer()
+        self.retry_samples, self.save_pending = [], False
+        # An outcome that was still waiting to be saved belongs to the forgotten network.
+        self.result_recorded = self.engine.state.status in TERMINAL
+        self.attempt_updates = self.attempt_samples = 0
+        self.update_log.clear()
+        self.finished_progress.clear()
+        self.first_progress = None
+        self.sync_policy()
+
+    def log_update(self, samples: list[Experience], commit: LearningCommit) -> None:
         """Summarise the rewards one weight update learned from."""
 
         def mean(kind: str) -> float | None:
             rewards = [sample.reward for sample in samples if sample.kind == kind]
             return round(fmean(rewards), 4) if rewards else None
 
-        stats = self.online.last_stats
+        stats = commit.stats
+        assert stats is not None
         self.update_log.append(
             {
-                "update": self.online.summary()["updates"],
+                "update": commit.updates,
                 "run": self.progress.run,
                 "tick": self.engine.state.tick,
                 "samples": len(samples),
                 "move_return": mean("move"),
                 "dispatch_reward": mean("dispatch"),
                 "conflicts": sum(sample.kind == "conflict" for sample in samples),
-                "kl": round(stats.kl, 6) if stats else None,
-                "step": stats.step if stats else None,
-                "saturated": round(stats.saturated, 4) if stats else None,
+                "accepted": stats.accepted,
+                "kl": round(stats.kl, 6),
+                "step": stats.step,
+                "saturated": round(stats.saturated, 4),
             }
         )
 
@@ -237,6 +256,7 @@ class SimulationSession:
             "layout": self.layout,
             "name": state.name,
             "status": state.status,
+            "valid": not self.training_invalid,
             "ticks": state.tick,
             "delivered": state.metrics.completed_tasks,
             "tasks": len(state.tasks),
@@ -246,6 +266,7 @@ class SimulationSession:
             "collision_attempts": state.neural_rejections,
             "network_decisions": self.engine.motion_decisions,
             "network_followed": self.engine.motion_followed,
+            "search_limits": self.engine.motion_search_limits,
             "training_attempt": state.training_loop.attempt if state.training_loop else None,
             "error": state.error,
         }
@@ -285,7 +306,7 @@ class SimulationSession:
     def record_training_result(self) -> None:
         state = self.engine.state
         training = state.training_loop
-        if not training or not training.active or self.retry_samples:
+        if not training or not training.active or self.save_pending:
             return
         if state.status != "COMPLETED" and state.status != "FAILED":
             return
@@ -375,7 +396,14 @@ class SimulationSession:
     async def step(self) -> None:
         state = self.engine.state
         before = state.tick
-        await asyncio.to_thread(self.engine.step)
+
+        def advance() -> None:
+            # Another simulation may have updated or rolled back the shared weights.
+            if self.online.current() is not self.engine.policy:
+                self.sync_policy()
+            self.engine.step()
+
+        await asyncio.to_thread(advance)
         if state.tick > before:
             self.motion_frames.append((state.tick, [r.position for r in state.robots]))
         self.track_progress()
@@ -413,14 +441,14 @@ class SimulationSession:
                         self.reset_engine(training)
                         self.start_run()
                         await self.publish()
-                    elif self.retry_samples or (
+                    elif self.save_pending or (
                         state.status in TERMINAL and not self.persisted and training is None
                     ):
                         await self.learn(flush=True)
                         self.record_training_result()
                         await self.publish()
                     state = self.engine.state
-                    if self.persistence_warning or self.retry_samples:
+                    if self.persistence_warning or self.save_pending:
                         delay = 5.0
                     elif state.status == "RUNNING":
                         # Speed is the target period, including the work to execute the step.
@@ -439,13 +467,13 @@ class SimulationSession:
             if action == "training-start":
                 if not training or not training.active:
                     await self.learn(flush=True)
-                    if self.retry_samples:
+                    if self.save_pending:
                         raise ValueError("Training progress could not be saved. Try again.")
                     self.reset_engine(TrainingLoop())
                     self.start_run()
             elif action == "reset":
                 await self.learn(flush=True)
-                if self.retry_samples:
+                if self.save_pending:
                     raise ValueError("Training progress could not be saved. Try again.")
                 self.reset_engine()
             elif action == "start":

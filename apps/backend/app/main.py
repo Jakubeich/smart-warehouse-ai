@@ -4,7 +4,7 @@ import io
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Annotated, Any
 
 import anyio
@@ -19,7 +19,7 @@ from app.core.generator import GeneratorRequest, generate
 from app.domain.models import Scenario, SimulationState, TransportTask, Warehouse
 from app.experiments.service import Experiments
 from app.learning.service import Learning, LearningRequest
-from app.neural.online import ExperienceBuffer, OnlineLearning
+from app.neural.online import OnlineLearning
 from app.persistence.database import Repository
 from app.schemas.requests import (
     AvailabilityRequest,
@@ -132,7 +132,7 @@ def create_app(database: Repository | None = None) -> FastAPI:
             return
         async with session.lock:
             await session.learn(flush=True)
-            if session.retry_samples:
+            if session.save_pending:
                 raise HTTPException(503, "Učení se nepodařilo uložit. Zkuste akci znovu.")
             if session.task:
                 session.task.cancel()
@@ -221,7 +221,9 @@ def create_app(database: Repository | None = None) -> FastAPI:
         return repository.list("scenario")
 
     @app.delete("/api/scenarios", status_code=204)
-    def delete_scenario(scenario_id: Annotated[str, Query(min_length=1, max_length=100)]) -> Response:
+    def delete_scenario(
+        scenario_id: Annotated[str, Query(min_length=1, max_length=100)],
+    ) -> Response:
         repository.delete("scenario", scenario_id)
         return Response(status_code=204)
 
@@ -237,14 +239,15 @@ def create_app(database: Repository | None = None) -> FastAPI:
     async def reset_neural_model() -> dict[str, Any]:
         """Forget online updates; running simulations continue with the pretrained weights."""
         async with session_changes:
-            for session in list(sessions.values()):
-                async with session.lock:
-                    session.engine.experience = ExperienceBuffer()
-                    session.retry_samples = []
-            await asyncio.to_thread(online.reset)
-            for session in list(sessions.values()):
-                async with session.lock:
-                    session.sync_policy()
+            # Hold every simulation still, so none adds experience of the old weights, and
+            # forget the sessions' learning only after the reset is saved.
+            affected = list(sessions.values())
+            async with AsyncExitStack() as held:
+                for session in affected:
+                    await held.enter_async_context(session.lock)
+                await asyncio.to_thread(online.reset)
+                for session in affected:
+                    session.forget_learning()
         return online.overview()
 
     @app.get("/api/learning")

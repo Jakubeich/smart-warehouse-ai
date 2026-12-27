@@ -6,12 +6,13 @@ the reward that followed. Every ``UPDATE_TICKS`` ticks and at the end of a run t
 weights move along the policy gradient (REINFORCE with a running baseline):
 
 * motion: progress toward the goal minus a per-tick time cost, plus a goal bonus,
-  summed over the next ``HORIZON`` ticks with discount ``GAMMA``. Fewer steps, shorter
-  routes and less waiting therefore earn a higher return;
+  summed over the next ``HORIZON`` ticks with discount ``GAMMA``. The return is compared
+  with what an unobstructed shortest route would earn from the same place, so a choice
+  is judged by what it lost and not by how close to its goal the robot already was;
 * collision attempts: a proposal the central validator had to reject is penalised;
-* dispatch: optimistic duration divided by the measured duration of the trip, so a
-  task, charger or parking choice that finished quickly is reinforced; a choice left
-  unfinished when a run fails is penalised.
+* dispatch: share of the measured trip that did useful work (carrying, loading or
+  charging, without the empty drive there), so a nearby task or charger reached without
+  delay is reinforced; a choice left unfinished when a run fails is penalised.
 
 The updated weights are saved in PostgreSQL and used from the next tick on by every
 running simulation and by all later runs.
@@ -67,7 +68,9 @@ ANCHOR = 0.0005
 MAX_GRADIENT_NORM = 1.0
 ADVANTAGE_CLIP = 3.0
 BASELINE_DECAY = 0.98
-EXPLORATION = 0.05
+# Explored moves are really driven. With 2 % or more, 32 robots on a 64x64 map kept jamming
+# and the network did not learn its way out (docs/experiments/neural-online-rl/report.md).
+EXPLORATION = 0.01
 # A decision is saturated when one candidate has more than this softmax probability.
 SATURATED = 0.999
 # Softmax temperature of the learned policy. Scores of the pretrained network differ by
@@ -89,6 +92,8 @@ class Experience:
     chosen: int
     reward: float
     kind: Kind
+    # Return an unobstructed shortest route would have earned from the same place.
+    reference: float = 0.0
 
 
 @dataclass
@@ -96,6 +101,7 @@ class _Step:
     candidates: Candidates
     chosen: int
     reward: float
+    distance: int | None = None
 
 
 @dataclass
@@ -103,7 +109,7 @@ class _Dispatch:
     candidates: Candidates
     chosen: int
     tick: int
-    optimistic_ticks: float
+    useful_ticks: float
 
 
 def discounted(rewards: Sequence[float]) -> float:
@@ -111,6 +117,17 @@ def discounted(rewards: Sequence[float]) -> float:
     for reward in reversed(rewards):
         total = reward + GAMMA * total
     return total
+
+
+def ideal_return(distance: int | None, steps: int) -> float:
+    """Return of ``steps`` ticks on an unobstructed shortest route ``distance`` cells long."""
+    if distance is None:
+        return 0.0
+    moves = min(distance, steps)
+    rewards = [1 - STEP_COST] * moves
+    if moves and moves == distance:
+        rewards[-1] += GOAL_BONUS
+    return discounted(rewards)
 
 
 @dataclass
@@ -122,36 +139,52 @@ class ExperienceBuffer:
     pending: dict[str, _Dispatch] = field(default_factory=dict)
 
     def motion(
-        self, robot_id: str, candidates: Candidates, chosen: int, reward: float, *, arrived: bool
+        self,
+        robot_id: str,
+        candidates: Candidates,
+        chosen: int,
+        reward: float,
+        *,
+        arrived: bool,
+        distance: int | None = None,
     ) -> None:
         trace = self.traces.setdefault(robot_id, [])
-        trace.append(_Step(candidates, chosen, reward))
+        trace.append(_Step(candidates, chosen, reward, distance))
         if arrived:
             self._flush(robot_id)
         elif len(trace) >= HORIZON:
             first = trace.pop(0)
             rewards = [first.reward, *(step.reward for step in trace[: HORIZON - 1])]
-            self.ready.append(
-                Experience(first.candidates, first.chosen, discounted(rewards), "move")
-            )
+            self._returned(first, rewards)
 
     def _flush(self, robot_id: str) -> None:
         trace = self.traces.pop(robot_id, [])
         for index, step in enumerate(trace):
             rewards = [s.reward for s in trace[index : index + HORIZON]]
-            self.ready.append(Experience(step.candidates, step.chosen, discounted(rewards), "move"))
+            self._returned(step, rewards)
+
+    def _returned(self, step: _Step, rewards: list[float]) -> None:
+        self.ready.append(
+            Experience(
+                step.candidates,
+                step.chosen,
+                discounted(rewards),
+                "move",
+                ideal_return(step.distance, len(rewards)),
+            )
+        )
 
     def conflict(self, candidates: Candidates, chosen: int) -> None:
         self.ready.append(Experience(candidates, chosen, -CONFLICT_PENALTY, "conflict"))
 
     def dispatch_started(
-        self, robot_id: str, candidates: Candidates, chosen: int, tick: int, optimistic: float
+        self, robot_id: str, candidates: Candidates, chosen: int, tick: int, useful: float
     ) -> None:
-        self.pending[robot_id] = _Dispatch(candidates, chosen, tick, optimistic)
+        self.pending[robot_id] = _Dispatch(candidates, chosen, tick, useful)
 
     def dispatch_finished(self, robot_id: str, tick: int) -> None:
         if entry := self.pending.pop(robot_id, None):
-            ratio = entry.optimistic_ticks / max(tick - entry.tick, 1)
+            ratio = entry.useful_ticks / max(tick - entry.tick, 1)
             self.ready.append(
                 Experience(entry.candidates, entry.chosen, min(1.0, ratio), "dispatch")
             )
@@ -298,6 +331,17 @@ class UpdateStats:
     step: float = 1.0
     # Share of the decisions with a choice where one candidate is all but certain.
     saturated: float = 0.0
+    # False when no step satisfied the trust region and the weights stayed as they were.
+    accepted: bool = True
+
+
+@dataclass(frozen=True)
+class LearningCommit:
+    """What one saved call of ``OnlineLearning.learn`` led to."""
+
+    policy: NeuralPolicy
+    updates: int
+    stats: UpdateStats | None
 
 
 def layout_rate(updates: int) -> float:
@@ -349,13 +393,14 @@ def policy_gradient(
 
     With ``max_kl`` the step is halved until the mean KL divergence between the old and
     the new policy on these decisions is within the limit (a backtracking trust region).
+    If no tried step fits, ``policy`` itself is returned and the stats are not accepted.
     """
     rate = LEARNING_RATE if rate is None else rate
     advantages = np.zeros(len(samples))
     for kind in ("move", "dispatch"):
         index = [i for i, sample in enumerate(samples) if sample.kind == kind]
         if index:
-            returns = np.asarray([samples[i].reward for i in index])
+            returns = np.asarray([samples[i].reward - samples[i].reference for i in index])
             advantages[index] = baselines.setdefault(kind, Baseline()).advantages(returns)
     for i, sample in enumerate(samples):
         if sample.kind == "conflict":
@@ -426,6 +471,8 @@ def policy_gradient(
             fraction /= 2
             layers = stepped(fraction)
             kl = divergence(layers)
+    # Written so that a divergence that is not a number is rejected too.
+    accepted = max_kl is None or kl <= max_kl
     training = {
         **seed.training,
         "status": "online_reinforcement",
@@ -436,9 +483,12 @@ def policy_gradient(
         float(np.mean([sample.reward for sample in samples])),
         norm,
         kl,
-        fraction,
+        fraction if accepted else 0.0,
         saturated,
+        accepted,
     )
+    if not accepted:
+        return policy, stats
     return NeuralPolicy.from_layers(layers, training), stats
 
 
@@ -456,7 +506,6 @@ class OnlineLearning:
         # Per layout: updates learned there, consecutive failures, rollbacks and the
         # best measured weights.
         self.layouts: dict[str, dict[str, Any]] = {}
-        self.last_stats: UpdateStats | None = None
         self.lock = Lock()
 
     def restore(self) -> None:
@@ -474,8 +523,9 @@ class OnlineLearning:
             self.layouts = checkpoint.get("layouts", {})
 
     def current(self) -> NeuralPolicy:
-        with self.lock:
-            return self._policy
+        # Read without the lock: the reference is replaced in one step after a save, and
+        # every simulation checks it before every tick, also while another one is saving.
+        return self._policy
 
     def summary(self) -> dict[str, Any]:
         with self.lock:
@@ -536,7 +586,7 @@ class OnlineLearning:
         samples: int,
         baselines: dict[str, Baseline],
         history: list[dict[str, Any]],
-        layouts: dict[str, dict[str, Any]] | None = None,
+        layouts: dict[str, dict[str, Any]],
     ) -> None:
         self.repository.save(
             CHECKPOINT_KIND,
@@ -551,83 +601,83 @@ class OnlineLearning:
                     for kind, b in baselines.items()
                 },
                 "history": history,
-                "layouts": self.layouts if layouts is None else layouts,
+                "layouts": layouts,
             },
         )
 
-    def learn(self, samples: list[Experience], layout: str | None = None) -> NeuralPolicy | None:
-        """Apply one gradient step, save it and return the model every run uses next."""
-        if not samples:
-            return self.current()
+    def learn(
+        self,
+        samples: list[Experience],
+        layout: str | None = None,
+        result: dict[str, Any] | None = None,
+    ) -> LearningCommit | None:
+        """Apply one gradient step and, at the end of a run, record its measured outcome.
+
+        Both happen under one lock and in one save, so the outcome is judged with the
+        weights this very step produced, never with another simulation's, and a failed
+        save (None) leaves everything unchanged: the caller retries the same call.
+
+        On its layout the outcome may make the weights trusted or move learning back to
+        trusted or pretrained weights (see ``judge_run``). Runs stopped by the user and
+        runs marked ``valid: False`` say nothing about the weights and are only listed.
+        """
         with self.lock:
-            baselines = {
-                kind: Baseline(b.mean, b.variance, b.count) for kind, b in self.baselines.items()
-            }
-            layouts, record = self._layouts_with(layout) if layout else (self.layouts, None)
-            rate = layout_rate(record["updates"]) if record else LEARNING_RATE
-            policy, stats = policy_gradient(self._policy, self.seed, samples, baselines, rate=rate)
-            if record:
-                record["updates"] += 1
+            policy, stats = self._policy, None
+            updates, learned = self.updates, self.samples
+            baselines, history, layouts = self.baselines, self.history, self.layouts
+            record = None
+            if not samples and result is None:
+                return LearningCommit(policy, updates, None)
+            if layout:
+                layouts, record = self._layouts_with(layout)
+            if samples:
+                baselines = {
+                    kind: Baseline(b.mean, b.variance, b.count) for kind, b in baselines.items()
+                }
+                rate = layout_rate(record["updates"]) if record else LEARNING_RATE
+                policy, stats = policy_gradient(policy, self.seed, samples, baselines, rate=rate)
+                if stats.accepted:
+                    updates += 1
+                    learned += len(samples)
+                    if record:
+                        record["updates"] += 1
+            if result is not None:
+                entry = {
+                    **result,
+                    "model_id": policy.id,
+                    "updates": updates,
+                    "finished_at": datetime.now(UTC).isoformat(),
+                }
+                if (
+                    record
+                    and result.get("status") in {"COMPLETED", "FAILED"}
+                    and result.get("valid", True)
+                ):
+                    target, rejected = judge_run(
+                        record,
+                        completed=result["status"] == "COMPLETED",
+                        ticks=int(result["ticks"]),
+                        candidate={
+                            "model": policy.artifact,
+                            "model_id": policy.id,
+                            "updates": updates,
+                        },
+                    )
+                    if rejected:
+                        entry["rejected"] = rejected
+                    if target is not None:
+                        policy = self.seed if target.get("seed") else NeuralPolicy(target["model"])
+                        entry["rolled_back_to"] = policy.id
+                        entry["restarted"] = bool(target.get("seed"))
+                history = [*history, entry][-MAX_HISTORY:]
             try:
-                self._save(
-                    policy,
-                    self.updates + 1,
-                    self.samples + len(samples),
-                    baselines,
-                    self.history,
-                    layouts,
-                )
+                self._save(policy, updates, learned, baselines, history, layouts)
             except SQLAlchemyError:
                 logging.getLogger("warehouse").warning("Neural checkpoint save failed; will retry")
                 return None
-            self._policy, self.baselines, self.layouts = policy, baselines, layouts
-            self.updates += 1
-            self.samples += len(samples)
-            self.last_stats = stats
-            return policy
-
-    def record_run(self, result: dict[str, Any]) -> bool:
-        """Keep the measured outcome of a finished run for the learning curve.
-
-        On its layout the outcome may make the current weights trusted or move learning
-        back to trusted or pretrained weights (see ``judge_run``).
-        """
-        with self.lock:
-            policy = self._policy
-            layouts = self.layouts
-            entry = {
-                **result,
-                "model_id": policy.id,
-                "updates": self.updates,
-                "finished_at": datetime.now(UTC).isoformat(),
-            }
-            layout = result.get("layout")
-            if isinstance(layout, str):
-                layouts, record = self._layouts_with(layout)
-                target, rejected = judge_run(
-                    record,
-                    completed=result.get("status") == "COMPLETED",
-                    ticks=int(result["ticks"]),
-                    candidate={
-                        "model": policy.artifact,
-                        "model_id": policy.id,
-                        "updates": self.updates,
-                    },
-                )
-                if rejected:
-                    entry["rejected"] = rejected
-                if target is not None:
-                    policy = self.seed if target.get("seed") else NeuralPolicy(target["model"])
-                    entry["rolled_back_to"] = policy.id
-                    entry["restarted"] = bool(target.get("seed"))
-            history = [*self.history, entry][-MAX_HISTORY:]
-            try:
-                self._save(policy, self.updates, self.samples, self.baselines, history, layouts)
-            except SQLAlchemyError:
-                logging.getLogger("warehouse").warning("Run history save failed")
-                return False
-            self._policy, self.history, self.layouts = policy, history, layouts
-            return True
+            self._policy, self.updates, self.samples = policy, updates, learned
+            self.baselines, self.history, self.layouts = baselines, history, layouts
+            return LearningCommit(policy, updates, stats)
 
     def reset(self) -> NeuralPolicy:
         """Return to the pretrained weights and forget all online updates and history."""

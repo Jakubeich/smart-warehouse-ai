@@ -38,7 +38,6 @@ from app.neural.policy import (
     joint_moves,
     load_policy,
     motion_actions,
-    resolve_moves,
 )
 from app.scheduling.assignment import assign, feasible
 from app.simulation.invariants import (
@@ -91,6 +90,9 @@ class Engine:
         self.motion_decisions = 0
         self.motion_followed = 0
         self.motion_explored = 0
+        # Ticks in which some robots' joint move search ran out of budget.
+        self.motion_search_limits = 0
+        self.search_limited = False
         self.last_delivery_tick = 0
         if self.policy is None and scenario.config.scheduler == "learned" and predictor is None:
             raise ValueError("ML přiřazování vyžaduje natrénovaný model.")
@@ -337,7 +339,7 @@ class Engine:
             if action.kind == "idle":
                 chosen_robots.add(robot.id)
                 continue
-            if rank_score <= best_idle[robot.id]:
+            if rank_score <= best_idle.get(robot.id, float("-inf")):
                 continue
             if action.task:
                 if {action.task.pickup, action.task.dropoff} & (stations | goals):
@@ -346,22 +348,24 @@ class Engine:
                 continue
             chosen_robots.add(robot.id)
             if self.experience:
-                distance: float = self.grid.distance(robot.position, action.target) or 0
+                # Ticks of the trip that do useful work. The empty drive to the pickup or
+                # charger is left out: counting it would reward choosing distant ones.
+                useful = 0.0
                 if action.task:
-                    distance += (
+                    useful = (
                         (self.grid.distance(action.task.pickup, action.task.dropoff) or 0)
                         + action.task.load_duration
                         + action.task.unload_duration
                     )
                 elif action.kind == "charge":
-                    distance += (robot.battery_capacity - robot.battery) / s.config.charging_rate
+                    useful = (robot.battery_capacity - robot.battery) / s.config.charging_rate
                 choices = options[robot.id]
                 self.experience.dispatch_started(
                     robot.id,
                     tuple(choice.values for choice in choices),
                     choices.index(action),
                     s.tick,
-                    distance + 1,
+                    useful + 1,
                 )
             s.neural_decisions.append(
                 NeuralDecision(
@@ -410,6 +414,7 @@ class Engine:
         ranked: dict[str, list[tuple[float, Point]]] = {}
         candidates: dict[str, list[Action]] = {}
         greedy: dict[str, int] = {}
+        raw_scores: dict[str, dict[Point, float]] = {}
         for robot in s.robots:
             actions = motion_actions(
                 s,
@@ -426,19 +431,29 @@ class Engine:
             candidates[robot.id] = actions
             order = sorted(range(len(actions)), key=lambda i: -scores[i])
             greedy[robot.id] = order[0]
+            preference = list(scores)
             explored = self._explore(len(actions))
             if explored is not None:
                 self.motion_explored += 1
+                # The assignment compares scores, so the explored move has to outrank the
+                # robot's own best one to be executed. Reported scores stay the network's.
+                preference[explored] = scores[order[0]] + 1.0
                 order.remove(explored)
                 order.insert(0, explored)
-            ranked[robot.id] = [(scores[i], actions[i].target) for i in order]
+            ranked[robot.id] = [(preference[i], actions[i].target) for i in order]
+            raw_scores[robot.id] = {action.target: scores[i] for i, action in enumerate(actions)}
         old = {robot.id: robot.position for robot in s.robots}
-        joint = joint_moves(old, ranked)
-        if joint is None:
-            new, rejected = resolve_moves(old, ranked)
-        else:
-            new = joint
-            rejected = sum(choices[0][1] != new[robot] for robot, choices in ranked.items())
+        new, exhausted = joint_moves(old, ranked)
+        self.motion_search_limits += bool(exhausted)
+        # A jam runs out of budget tick after tick; report where it starts, count the rest.
+        if exhausted and not self.search_limited:
+            self.emit(
+                "NEURAL_SEARCH_LIMIT",
+                f"Joint move search ran out of budget for {len(exhausted)} robots; "
+                "they took legal moves that may not be the best combination.",
+            )
+        self.search_limited = bool(exhausted)
+        rejected = sum(choices[0][1] != new[robot] for robot, choices in ranked.items())
         self.motion_waits = {
             rid: self.motion_waits.get(rid, 0) + 1 for rid in ranked if old[rid] == new[rid]
         }
@@ -451,13 +466,12 @@ class Engine:
             decisions.append((rid, candidates[rid], first, executed))
             self.motion_decisions += 1
             self.motion_followed += executed == greedy[rid]
-            score = next(score for score, point in choices if point == new[rid])
             s.neural_decisions.append(
                 NeuralDecision(
                     robot_id=rid,
                     action="wait" if old[rid] == new[rid] else "move",
                     target=new[rid],
-                    score=score,
+                    score=raw_scores[rid][new[rid]],
                 )
             )
         return new, decisions
@@ -489,7 +503,7 @@ class Engine:
                 + (GOAL_BONUS if arrived else 0.0)
                 - (TRAFFIC_PENALTY if conflict else 0.0)
             )
-            self.experience.motion(rid, values, executed, reward, arrived=arrived)
+            self.experience.motion(rid, values, executed, reward, arrived=arrived, distance=before)
 
     def _plan(self) -> bool:
         s = self.state

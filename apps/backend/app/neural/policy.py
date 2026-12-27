@@ -20,6 +20,7 @@ from app.domain.models import (
     Point,
     Robot,
     SimulationState,
+    TaskStatus,
     TransportTask,
 )
 from app.scheduling.assignment import INFEASIBLE, energy_needed, hungarian
@@ -168,7 +169,12 @@ def dispatch_actions(
     goals: set[Point],
     occupied: set[Point],
 ) -> list[Action]:
-    """Every feasible dispatch choice of one idle robot; the network ranks them."""
+    """Every feasible dispatch choice of one idle robot; the network ranks them.
+
+    Staying idle is not offered on a station an unfinished task needs while the robot has
+    anywhere else to go: the network does not see that it blocks the station, and a robot
+    delivering there would circle around it until its battery is empty.
+    """
     actions = []
     eligible = []
     for task in pending:
@@ -253,6 +259,14 @@ def dispatch_actions(
                 ),
             )
         )
+    needed = {
+        p
+        for task in state.tasks
+        if task.status not in {TaskStatus.COMPLETED, TaskStatus.CANCELLED}
+        for p in (task.pickup, task.dropoff)
+    }
+    if actions and robot.position in needed:
+        return actions
     actions.append(
         Action(
             "idle",
@@ -393,6 +407,10 @@ def motion_actions(
     return actions
 
 
+# Partial assignments one group of robots may expand before its search gives up.
+SEARCH_NODES = 30
+
+
 def resolve_moves(
     origins: dict[str, Point],
     ranked: dict[str, list[tuple[float, Point]]],
@@ -428,17 +446,61 @@ def resolve_moves(
         rejected += len(losers)
 
 
+def conflict_groups(ranked: dict[str, list[tuple[float, Point]]]) -> list[list[str]]:
+    """Robots split into groups that share no candidate cell, so no move of one group can
+    collide with another. A robot's own cell is a candidate (wait), which covers swaps."""
+    parent = {robot: robot for robot in ranked}
+
+    def root(robot: str) -> str:
+        while parent[robot] != robot:
+            parent[robot] = parent[parent[robot]]
+            robot = parent[robot]
+        return robot
+
+    first: dict[Point, str] = {}
+    for robot, choices in ranked.items():
+        for _, cell in choices:
+            parent[root(robot)] = root(first.setdefault(cell, robot))
+    groups: dict[str, list[str]] = {}
+    for robot in ranked:
+        groups.setdefault(root(robot), []).append(robot)
+    return list(groups.values())
+
+
 def joint_moves(
     origins: dict[str, Point],
     ranked: dict[str, list[tuple[float, Point]]],
-) -> dict[str, Point] | None:
+) -> tuple[dict[str, Point], list[str]]:
     """Choose the collision-free combination of moves with the highest summed network score.
+
+    Independent groups of robots are solved separately, so the search budget of one group
+    does not depend on the rest of the fleet. Returns the moves and the robots of groups
+    whose search ran out of budget; those take the legal but possibly worse result of
+    ``resolve_moves`` and the caller has to report them.
+    """
+    moves = origins.copy()
+    exhausted: list[str] = []
+    stationary = {robot: cell for robot, cell in origins.items() if robot not in ranked}
+    for group in conflict_groups(ranked):
+        options = {robot: ranked[robot] for robot in group}
+        nearby = {**stationary, **{robot: origins[robot] for robot in group}}
+        best = _best_group_moves(nearby, options)
+        if best is None:
+            exhausted.extend(group)
+            best, _ = resolve_moves(nearby, options)
+        moves.update(best)
+    return moves, exhausted
+
+
+def _best_group_moves(
+    origins: dict[str, Point],
+    ranked: dict[str, list[tuple[float, Point]]],
+) -> dict[str, Point] | None:
+    """The best joint moves of one group, or None when SEARCH_NODES were not enough.
 
     Each robot ranks its own options; the assignment (Hungarian) then lets one robot
     step aside when that serves the fleet better than both waiting.
     """
-    if not ranked:
-        return origins.copy()
     robots = list(ranked)
     stationary = origins.keys() - ranked.keys()
     occupied = {origins[robot] for robot in stationary}
@@ -467,7 +529,7 @@ def joint_moves(
     cost, moves = solve(initial)
     pending = [(cost, next(order), initial, moves)]
     visited = {initial}
-    for _ in range(30):
+    for _ in range(SEARCH_NODES):
         if not pending:
             break
         total, _, forbidden, moves = heappop(pending)

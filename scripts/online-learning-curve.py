@@ -104,6 +104,8 @@ def outcome(engine: Engine) -> dict[str, Any]:
         "steps": sum(robot.distance for robot in state.robots),
         "waiting": state.metrics.total_waiting,
         "collision_attempts": state.neural_rejections,
+        "explored": engine.motion_explored,
+        "search_limits": engine.motion_search_limits,
     }
 
 
@@ -132,24 +134,26 @@ def learning_run(
     engine.state.status = "RUNNING"
     last = 0
     saturated = []
+    skipped = 0
     while engine.state.status not in TERMINAL:
         engine.step()
         terminal = engine.state.status in TERMINAL
         if terminal or engine.state.tick - last >= UPDATE_TICKS:
             last = engine.state.tick
             samples = experience.drain(final=terminal)[-MAX_UPDATE_SAMPLES:]
-            policy = online.learn(samples, layout)
-            assert policy is not None
-            engine.policy = policy
-            if online.last_stats:
-                saturated.append(online.last_stats.saturated)
-    result = outcome(engine)
-    assert online.record_run({**result, "layout": layout})
+            result = outcome(engine)
+            commit = online.learn(samples, layout, result if terminal else None)
+            assert commit is not None
+            engine.policy = commit.policy
+            if commit.stats:
+                saturated.append(commit.stats.saturated)
+                skipped += not commit.stats.accepted
     state = online.layout_view(layout)
     last = online.history[-1]
     return {
         **result,
         "updates": online.updates,
+        "skipped_updates": skipped,
         "learning_rate": state["learning_rate"],
         "rolled_back": "rolled_back_to" in last and not last.get("restarted"),
         "restarted": bool(last.get("restarted")),

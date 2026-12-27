@@ -42,10 +42,4 @@ uv run --directory apps/backend python ../../scripts/evaluate-neural-fleet.py --
 
 ## Průběžné učení při jízdě
 
-Živé běhy začínají s poslední uloženou verzí vah. Dokončená přeprava, nabíjení a návrat dávají pozitivní zpětnou vazbu. Posun k cíli je odměněn, opakované návštěvy a odmítnuté návrhy snižují skóre. Nedokončené přiřazení při selhání dostane zápornou odměnu. Model provádí malé aktualizace vah zpětným šířením chyby. Velikost změny je omezená a váhy jsou přitaženy k původnímu modelu, aby si zachovaly dovednosti z úvodního tréninku.
-
-Aktualizace probíhá po 64 krocích, pokud vznikly zkušenosti, a při dokončení, zastavení nebo opuštění simulace. Úspěšně uložený checkpoint v PostgreSQL obsahuje váhy, ID a počty aktualizací a zkušeností. Další krok běhu použije novou verzi. Nové běhy čtou poslední dostupnou verzi a server ji obnoví po restartu. U souběžných běhů server aktualizace ukládá po jedné. Aktuální krok každého běhu používá konkrétní verzi modelu a jeho ID je ve snapshotu.
-
-Historické párové měření se vztahuje k výchozím vahám. Testy průběžného učení ověřují změnu vah, jejich použití při dalším kroku a obnovu po restartu. Z dlouhodobé změny výkonu zatím nemáme měření. Zkušenosti vznikají při běhu simulace. Každá aktualizace může změnit rozhodnutí, zejména ve scénářích s úzkými průjezdy.
-
-Po natrénování nového výchozího modelu restartujte backend. Pokud se jeho ID změní, naváže průběžné učení z nových výchozích vah. Archivní měření obsahuje ID vah, pro které bylo získáno.
+Tato zpráva popisuje předtrénování výchozích vah. Učení za běhu, které síť dál mění z každé simulace, a jeho měření popisuje [samostatná zpráva](../neural-online-rl/report.md). Párové měření výše platí pro výchozí váhy s dřívějším výběrem tahů po jednom robotu. Dnes se tahy vybírají společně pro celou flotilu.

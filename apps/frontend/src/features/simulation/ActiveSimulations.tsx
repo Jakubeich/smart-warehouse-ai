@@ -60,7 +60,7 @@ export function ActiveSimulations() {
       </div>
       <ErrorPanel error={error || query.error} />
       {!runs.length ? (
-        <p className="subtle">Na serveru teď neběží žádná simulace.</p>
+        <p className="panel-empty">Na serveru teď neběží žádná simulace.</p>
       ) : (
         <div className="row-list" data-testid="active-simulations">
           {runs.map((run) => {

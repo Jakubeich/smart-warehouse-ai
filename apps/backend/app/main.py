@@ -4,7 +4,7 @@ import io
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Annotated, Any
 
 import anyio
@@ -20,7 +20,6 @@ from app.domain.models import Scenario, SimulationState, TransportTask, Warehous
 from app.experiments.service import Experiments
 from app.learning.service import Learning, LearningRequest
 from app.neural.online import OnlineLearning
-from app.neural.shared import shared_policy, shared_summary
 from app.persistence.database import Repository
 from app.schemas.requests import (
     AvailabilityRequest,
@@ -45,7 +44,7 @@ def create_app(database: Repository | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        await asyncio.to_thread(lambda: online.restore(shared_policy(repository)))
+        await asyncio.to_thread(online.restore)
         # Persisted RUNNING jobs lost their process at restart; never pretend they survived.
         for job in await asyncio.to_thread(repository.list, "experiment"):
             if job["status"] == "RUNNING":
@@ -133,7 +132,7 @@ def create_app(database: Repository | None = None) -> FastAPI:
             return
         async with session.lock:
             await session.learn(flush=True)
-            if session.retry_samples:
+            if session.save_pending:
                 raise HTTPException(503, "Učení se nepodařilo uložit. Zkuste akci znovu.")
             if session.task:
                 session.task.cancel()
@@ -222,7 +221,9 @@ def create_app(database: Repository | None = None) -> FastAPI:
         return repository.list("scenario")
 
     @app.delete("/api/scenarios", status_code=204)
-    def delete_scenario(scenario_id: Annotated[str, Query(min_length=1, max_length=100)]) -> Response:
+    def delete_scenario(
+        scenario_id: Annotated[str, Query(min_length=1, max_length=100)],
+    ) -> Response:
         repository.delete("scenario", scenario_id)
         return Response(status_code=204)
 
@@ -232,7 +233,22 @@ def create_app(database: Repository | None = None) -> FastAPI:
 
     @app.get("/api/neural")
     def neural_model() -> dict[str, Any]:
-        return {**online.overview(), "shared_training": shared_summary(repository)}
+        return online.overview()
+
+    @app.post("/api/neural/reset")
+    async def reset_neural_model() -> dict[str, Any]:
+        """Forget online updates; running simulations continue with the pretrained weights."""
+        async with session_changes:
+            # Hold every simulation still, so none adds experience of the old weights, and
+            # forget the sessions' learning only after the reset is saved.
+            affected = list(sessions.values())
+            async with AsyncExitStack() as held:
+                for session in affected:
+                    await held.enter_async_context(session.lock)
+                await asyncio.to_thread(online.reset)
+                for session in affected:
+                    session.forget_learning()
+        return online.overview()
 
     @app.get("/api/learning")
     def learning_overview() -> dict[str, Any]:
@@ -321,6 +337,13 @@ def create_app(database: Repository | None = None) -> FastAPI:
         session = session_for(sid)
         async with session.lock:
             return session.engine.state.model_copy(deep=True)
+
+    @app.get("/api/simulations/{sid}/learning")
+    async def simulation_learning(sid: str) -> dict[str, object]:
+        """Learning curve, run progress and weight updates of one live simulation."""
+        session = session_for(sid)
+        async with session.lock:
+            return session.learning_view()
 
     @app.delete("/api/simulations/{sid}", status_code=204)
     async def delete_simulation(sid: str) -> Response:

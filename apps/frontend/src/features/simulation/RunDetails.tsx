@@ -63,11 +63,11 @@ export function RunDetails({ simulation: s }: { simulation: Simulation }) {
             {s.config.control === "neural" ? (
               <>
                 <div className="detail-row">
-                  <span>Odmítnuté návrhy pohybu</span>
+                  <span>Kolizní návrhy (neprovedené)</span>
                   <strong>{s.neural_rejections}</strong>
                 </div>
                 <div className="detail-row">
-                  <span>Převzaté ověřené modely</span>
+                  <span>Aktualizace vah z jízd</span>
                   <strong>{format(s.neural_updates)}</strong>
                 </div>
               </>

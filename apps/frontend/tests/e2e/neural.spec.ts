@@ -11,10 +11,15 @@ test("neuronová síť řídí živý sklad a výměna pohledu nemění stav", a
   });
   await page.goto("/learning");
   const panel = page.getByRole("region", { name: "Neuronové řízení flotily" });
-  await expect(panel.getByRole("table")).toContainText("Dokončené scénáře");
+  await expect(
+    panel.getByRole("table").filter({ hasText: "Dokončené scénáře" }),
+  ).toBeVisible();
+  await expect(panel.getByRole("heading", { name: "Křivka učení" })).toBeVisible();
   await expect(panel.getByText("Společný model flotily")).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(panel.getByRole("button")).toBeVisible();
+  await expect(
+    panel.getByRole("button", { name: "Otevřít ukázkový sklad" }),
+  ).toBeVisible();
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(390);
